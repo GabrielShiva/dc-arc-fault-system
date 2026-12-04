@@ -1,0 +1,2 @@
+set(WIFI_SSID "minha_rede" CACHE STRING "" FORCE)
+set(WIFI_PASSWORD "minha_senha" CACHE STRING "" FORCE)

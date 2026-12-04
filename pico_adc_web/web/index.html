@@ -1,0 +1,275 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Pico W - Detector de Arco CC & Corrente AC</title>
+<style>
+  :root { --bg:#111418; --panel:#1a1f26; --fg:#e6e6e6; --mut:#8a94a3; --grid:#2a313b;
+          --sig:#4fc3f7; --spec:#ffb74d; --acc:#81c784; --err:#ef5350; --warn:#ffa726; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg);
+         font:14px/1.4 system-ui,-apple-system,Segoe UI,Roboto,sans-serif; }
+  header { padding:12px 16px; display:flex; flex-wrap:wrap; gap:12px; align-items:center;
+           border-bottom:1px solid var(--grid); }
+  h1 { font-size:16px; font-weight:500; margin:0 12px 0 0; }
+  label { color:var(--mut); display:flex; gap:6px; align-items:center; }
+  select, button, input { background:var(--panel); color:var(--fg); border:1px solid var(--grid);
+           border-radius:6px; padding:4px 8px; font:inherit; }
+  button { cursor:pointer; }
+  button:hover { border-color:var(--mut); }
+  main { padding:12px 16px; display:grid; gap:12px; }
+  .stats { display:grid; grid-template-columns:repeat(auto-fit,minmax(135px,1fr)); gap:8px; }
+  .stat { background:var(--panel); border-radius:8px; padding:8px 10px; border:1px solid transparent; transition:0.2s; }
+  .stat b { display:block; font-size:18px; font-weight:500; }
+  .stat span { color:var(--mut); font-size:12px; }
+  .stat.ok { border-color:rgba(129,199,132,0.35); }
+  .stat.ok b { color:var(--acc); }
+  .stat.calib { border-color:rgba(255,167,38,0.35); }
+  .stat.calib b { color:var(--warn); }
+  .stat.alarm { background:rgba(239,83,80,0.16); border-color:var(--err); }
+  .stat.alarm b { color:var(--err); font-weight:700; }
+  .plot { background:var(--panel); border-radius:8px; padding:8px; }
+  .plot h2 { font-size:13px; font-weight:500; color:var(--mut); margin:0 0 4px 4px; }
+  canvas { width:100%; height:290px; display:block; }
+  #status { margin-left:auto; color:var(--mut); font-size:12px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Corrente AC &mdash; Pico W</h1>
+  <label>Taxa
+    <select id="dec">
+      <option value="1">500 kS/s (8,2 ms)</option>
+      <option value="2" selected>250 kS/s (16 ms)</option>
+      <option value="5">100 kS/s (41 ms)</option>
+      <option value="10">50 kS/s (82 ms)</option>
+      <option value="25">20 kS/s (205 ms)</option>
+      <option value="50">10 kS/s (410 ms)</option>
+      <option value="100">5 kS/s (0,82 s)</option>
+      <option value="250">2 kS/s (2 s)</option>
+      <option value="500">1 kS/s (4,1 s)</option>
+    </select>
+  </label>
+  <label>Sinal
+    <select id="unit">
+      <option value="A">Corrente (A)</option>
+      <option value="V">Tensão no pino (V)</option>
+    </select>
+  </label>
+  <label>Espectro
+    <select id="scale">
+      <option value="db">dB (A)</option>
+      <option value="lin">Linear (A pico)</option>
+    </select>
+  </label>
+  <label>Até <input id="fmax" type="number" min="10" step="1000" value="90000" style="width:90px"> Hz</label>
+  <button id="pause">Pausar</button>
+  <button id="recal" title="Recalibra o piso espectral sem arco">Recalibrar Baseline</button>
+  <span id="status">conectando...</span>
+</header>
+<main>
+  <div class="stats">
+    <div class="stat" id="card_arc"><span>Estado do Sistema</span><b id="s_arc">-</b></div>
+    <div class="stat"><span>Elevação Piso (&Delta;dB)</span><b id="s_ddb">-</b></div>
+    <div class="stat"><span>Corrente RMS (AC)</span><b id="s_rms">-</b></div>
+    <div class="stat"><span>Pico</span><b id="s_pk">-</b></div>
+    <div class="stat"><span>Frequência do maior pico</span><b id="s_f">-</b></div>
+    <div class="stat"><span>Média no pino</span><b id="s_vm">-</b></div>
+    <div class="stat"><span>Taxa / resolução FFT</span><b id="s_fs">-</b></div>
+    <div class="stat"><span>Quadros / s</span><b id="s_fps">-</b></div>
+  </div>
+  <div class="plot"><h2>Forma de onda</h2><canvas id="cw"></canvas></div>
+  <div class="plot"><h2>Espectro (janela de Hann, amplitude de pico) &mdash; linha tracejada: mediana banda 1&ndash;75 kHz</h2><canvas id="cs"></canvas></div>
+</main>
+<script>
+// Sincronizado com acq.h (SENS_V_PER_A = 0.259f, sizeof(frame_hdr_t) = 44)
+const ADC_VREF = 3.3, SENS = 0.259, HDR = 44;
+
+const $ = id => document.getElementById(id);
+let paused = false, lastSeq = -1, frames = 0, tFps = performance.now();
+
+$('pause').onclick = () => { paused = !paused; $('pause').textContent = paused ? 'Continuar' : 'Pausar'; };
+$('dec').onchange = () => fetch('/cfg?dec=' + $('dec').value).catch(() => {});
+$('recal').onclick = () => fetch('/cfg?recal=1').catch(() => {});
+fetch('/cfg?dec=' + $('dec').value).catch(() => {});
+
+function fmtA(x) { return Math.abs(x) < 1 ? (x * 1000).toFixed(1) + ' mA' : x.toFixed(3) + ' A'; }
+function fmtF(f) { return f >= 1000 ? (f / 1000).toFixed(3) + ' kHz' : f.toFixed(2) + ' Hz'; }
+
+// Desenha uma curva com grade, linha de referência opcional e rótulos
+function plot(cv, xs, ys, opt) {
+  const dpr = window.devicePixelRatio || 1;
+  const W = cv.clientWidth, H = cv.clientHeight;
+  if (cv.width !== W * dpr) { cv.width = W * dpr; cv.height = H * dpr; }
+  const g = cv.getContext('2d');
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.clearRect(0, 0, W, H);
+  const L = 62, R = 10, T = 8, B = 26, pw = W - L - R, ph = H - T - B;
+  const [x0, x1] = opt.xr, [y0, y1] = opt.yr;
+  const X = x => L + (x - x0) / (x1 - x0) * pw;
+  const Y = y => T + (1 - (y - y0) / (y1 - y0)) * ph;
+  const css = getComputedStyle(document.body);
+
+  g.strokeStyle = css.getPropertyValue('--grid'); g.fillStyle = css.getPropertyValue('--mut');
+  g.font = '11px system-ui'; g.lineWidth = 1;
+  for (let i = 0; i <= 8; i++) {                         // grade vertical
+    const x = x0 + (x1 - x0) * i / 8, px = X(x);
+    g.beginPath(); g.moveTo(px, T); g.lineTo(px, T + ph); g.stroke();
+    g.textAlign = 'center'; g.fillText(opt.xf(x), px, H - 8);
+  }
+  for (let i = 0; i <= 6; i++) {                         // grade horizontal
+    const y = y0 + (y1 - y0) * i / 6, py = Y(y);
+    g.beginPath(); g.moveTo(L, py); g.lineTo(L + pw, py); g.stroke();
+    g.textAlign = 'right'; g.fillText(opt.yf(y), L - 6, py + 4);
+  }
+
+  g.save(); g.beginPath(); g.rect(L, T, pw, ph); g.clip();
+
+  // Linha horizontal de referência (ex: mediana espectral floor_db)
+  if (opt.refY != null && opt.refY >= y0 && opt.refY <= y1) {
+    const ry = Y(opt.refY);
+    g.strokeStyle = opt.refColor || css.getPropertyValue('--acc');
+    g.setLineDash([6, 4]); g.lineWidth = 1.2;
+    g.beginPath(); g.moveTo(L, ry); g.lineTo(L + pw, ry); g.stroke();
+    g.setLineDash([]);
+  }
+
+  g.strokeStyle = opt.color; g.lineWidth = 1.3; g.beginPath();
+  // Reduz para no máx. ~2 pontos por pixel (mín/máx por coluna)
+  const n = xs.length, step = Math.max(1, Math.floor(n / (pw * 2)));
+  for (let i = 0; i < n; i += step) {
+    let lo = ys[i], hi = ys[i];
+    for (let j = i + 1; j < Math.min(n, i + step); j++) { lo = Math.min(lo, ys[j]); hi = Math.max(hi, ys[j]); }
+    const px = X(xs[i]);
+    if (i === 0) g.moveTo(px, Y(lo)); else g.lineTo(px, Y(lo));
+    if (hi !== lo) g.lineTo(px, Y(hi));
+  }
+  g.stroke(); g.restore();
+
+  // Cursor: amostra mais próxima do mouse
+  cv._p = { xs, ys, opt };
+  if (cv._mx == null) return;
+  const mx = cv._mx;
+  if (mx < L || mx > L + pw) return;
+  const xv = x0 + (mx - L) / pw * (x1 - x0);
+  let a = 0, b = n - 1;                                  // busca binária (xs crescente)
+  while (b - a > 1) { const m = (a + b) >> 1; if (xs[m] < xv) a = m; else b = m; }
+  const i = Math.abs(xs[a] - xv) <= Math.abs(xs[b] - xv) ? a : b;
+  const cx = X(xs[i]), cy = Math.min(T + ph, Math.max(T, Y(ys[i])));
+  g.strokeStyle = css.getPropertyValue('--mut'); g.setLineDash([4, 3]); g.lineWidth = 1;
+  g.beginPath(); g.moveTo(cx, T); g.lineTo(cx, T + ph); g.lineTo(L, cy); g.lineTo(L + pw, cy); g.stroke();
+  g.setLineDash([]);
+  g.fillStyle = opt.color; g.beginPath(); g.arc(cx, cy, 4, 0, 6.2832); g.fill();
+  const lines = opt.tip(i);
+  g.font = '12px system-ui';
+  const tw = Math.max(...lines.map(s => g.measureText(s).width)) + 16, th = lines.length * 16 + 8;
+  let bx = cx + 12, by = cy - th - 10;
+  if (bx + tw > W - 2) bx = cx - 12 - tw;
+  if (by < 2) by = cy + 12;
+  g.fillStyle = 'rgba(17,20,24,0.92)'; g.strokeStyle = opt.color;
+  g.beginPath(); g.rect(bx, by, tw, th); g.fill(); g.stroke();
+  g.fillStyle = css.getPropertyValue('--fg'); g.textAlign = 'left';
+  lines.forEach((s, k) => g.fillText(s, bx + 8, by + 16 + k * 16 - 2));
+}
+
+// Mouse: guarda posição e redesenha (útil com o gráfico pausado)
+for (const id of ['cw', 'cs']) {
+  const cv = $(id);
+  const redraw = () => { const p = cv._p; if (p) plot(cv, p.xs, p.ys, p.opt); };
+  cv.addEventListener('mousemove', e => { cv._mx = e.offsetX; if (paused) redraw(); });
+  cv.addEventListener('mouseleave', () => { cv._mx = null; if (paused) redraw(); });
+}
+
+function draw(buf) {
+  const dv = new DataView(buf);
+  if (dv.getUint32(0, true) !== 0x43444150) return;
+  const seq = dv.getUint32(4, true), fs = dv.getFloat32(8, true),
+        n = dv.getUint16(12, true), dec = dv.getUint16(14, true),
+        vmean = dv.getFloat32(16, true), irms = dv.getFloat32(20, true),
+        ipk = dv.getFloat32(24, true), fpk = dv.getFloat32(28, true),
+        floorDb = dv.getFloat32(32, true), deltaDb = dv.getFloat32(36, true),
+        arcDet = dv.getUint8(40), arcPersist = dv.getUint8(41), baseOk = dv.getUint8(42);
+  if (seq === lastSeq) return;
+  lastSeq = seq; frames++;
+
+  const raw = new Uint16Array(buf, HDR, n);
+  const amp = new Float32Array(buf, HDR + 2 * n, n / 2);
+  const css = getComputedStyle(document.body);
+
+  // Forma de onda
+  const unitA = $('unit').value === 'A';
+  const t = new Float32Array(n), y = new Float32Array(n);
+  let lo = Infinity, hi = -Infinity;
+  for (let i = 0; i < n; i++) {
+    t[i] = i / fs * 1000;                                // ms
+    const v = raw[i] / 16 * ADC_VREF / 4096;
+    y[i] = unitA ? (v - vmean) / SENS : v;
+    lo = Math.min(lo, y[i]); hi = Math.max(hi, y[i]);
+  }
+  let yr;
+  if (unitA) { const m = Math.max(Math.abs(lo), Math.abs(hi), 0.05) * 1.15; yr = [-m, m]; }
+  else yr = [0, ADC_VREF];
+  plot($('cw'), t, y, { xr: [0, t[n - 1]], yr, color: css.getPropertyValue('--sig'),
+    xf: x => x.toFixed(x < 10 ? 2 : 1) + ' ms', yf: v => unitA ? v.toFixed(2) + ' A' : v.toFixed(2) + ' V',
+    tip: i => [`t = ${t[i].toFixed(3)} ms`, unitA ? `i = ${fmtA(y[i])}` : `v = ${y[i].toFixed(4)} V`,
+               `amostra ${i} (código ${(raw[i] / 16).toFixed(1)})`] });
+
+  // Espectro
+  const df = fs / n, fmax = Math.min(+$('fmax').value || fs / 2, fs / 2);
+  const kmax = Math.max(2, Math.min(n / 2, Math.ceil(fmax / df) + 1));
+  const f = new Float32Array(kmax), s = new Float32Array(kmax);
+  const db = $('scale').value === 'db';
+  let smax = 1e-9;
+  for (let k = 0; k < kmax; k++) {
+    f[k] = k * df;
+    s[k] = db ? 20 * Math.log10(amp[k] + 1e-9) : amp[k];
+    if (k > 0) smax = Math.max(smax, s[k]);
+  }
+  const sr = db ? [-100, Math.max(0, Math.ceil(smax / 10) * 10 + 10)] : [0, smax * 1.15];
+  plot($('cs'), f, s, { xr: [0, f[kmax - 1]], yr: sr, color: css.getPropertyValue('--spec'),
+    refY: db ? floorDb : null,
+    refColor: arcDet ? css.getPropertyValue('--err') : css.getPropertyValue('--acc'),
+    xf: fmtF, yf: v => db ? v.toFixed(0) + ' dB' : fmtA(v),
+    tip: k => [`f = ${fmtF(f[k])}`, `${fmtA(amp[k])} (pico)`, `${(20 * Math.log10(amp[k] + 1e-9)).toFixed(2)} dB`] });
+
+  // Atualização dos cards
+  const cardArc = $('card_arc');
+  if (!baseOk) {
+    cardArc.className = 'stat calib';
+    $('s_arc').textContent = 'Calibrando...';
+    $('s_ddb').textContent = floorDb.toFixed(1) + ' dB';
+  } else if (arcDet) {
+    cardArc.className = 'stat alarm';
+    $('s_arc').textContent = 'ARCO DETECTADO';
+    $('s_ddb').textContent = (deltaDb >= 0 ? '+' : '') + deltaDb.toFixed(1) + ' dB';
+  } else {
+    cardArc.className = 'stat ok';
+    $('s_arc').textContent = arcPersist > 0 ? `Alerta (${arcPersist}/6)` : 'Normal';
+    $('s_ddb').textContent = (deltaDb >= 0 ? '+' : '') + deltaDb.toFixed(1) + ' dB';
+  }
+
+  $('s_rms').textContent = fmtA(irms);
+  $('s_pk').textContent = fmtA(ipk);
+  $('s_f').textContent = fmtF(fpk);
+  $('s_vm').textContent = vmean.toFixed(4) + ' V';
+  $('s_fs').textContent = (fs >= 1000 ? (fs / 1000) + ' kS/s' : fs + ' S/s') + ' / ' + fmtF(df);
+  if ($('dec').value != dec) $('status').textContent = 'aplicando taxa...';
+}
+
+async function loop() {
+  if (!paused) {
+    try {
+      const r = await fetch('/data', { cache: 'no-store' });
+      if (r.ok) { draw(await r.arrayBuffer()); $('status').textContent = 'online'; }
+      else $('status').textContent = 'aguardando dados...';
+    } catch (e) { $('status').textContent = 'sem conexão'; }
+  }
+  const now = performance.now();
+  if (now - tFps > 2000) { $('s_fps').textContent = (frames * 1000 / (now - tFps)).toFixed(1); frames = 0; tFps = now; }
+  setTimeout(loop, 50);
+}
+loop();
+</script>
+</body>
+</html>
