@@ -1,7 +1,11 @@
-# Pico W: osciloscópio e espectro da corrente AC via Wi-Fi
+# Pico W: aquisição do ADC a 500 kS/s e envio pela USB
 
-Lê a saída do condicionador do ACS712 no ADC do RP2040 a **500 kS/s com DMA**,
-calcula a FFT no próprio Pico e mostra forma de onda e espectro no navegador.
+Lê a saída do condicionador do ACS712 no ADC do RP2040 a **500 kS/s com DMA
+em ping-pong** e envia as amostras brutas pela **USB serial** para o PC.
+O Pico não faz nenhum processamento: janela, FFT, tensão e corrente são
+calculadas no PC.
+
+> A versão anterior (página web, FFT e detector de arco no Pico) está na branch `main`.
 
 ## Ligações
 
@@ -18,41 +22,73 @@ com o chip de Wi-Fi.
 
 ## Compilação
 
-Requisitos: Pico SDK 2.x, `arm-none-eabi-gcc`, CMake e Python 3.
+Requisitos: Pico SDK 2.x, `arm-none-eabi-gcc`, CMake e Ninja (ou o botão
+Compile da extensão Raspberry Pi Pico do VS Code). Não precisa de credenciais
+de Wi-Fi.
 
 ```bash
-export PICO_SDK_PATH=/caminho/para/pico-sdk
 mkdir build && cd build
-cmake -DWIFI_SSID="sua_rede" -DWIFI_PASSWORD="sua_senha" ..
-make -j
+cmake -G Ninja ..
+ninja
 ```
 
 Segure BOOTSEL, conecte a USB e copie `pico_adc_web.uf2` para o drive RPI-RP2.
-Abra um terminal serial na porta USB do Pico: o endereço IP aparece lá.
-Acesse `http://<ip>/` no navegador (mesma rede).
+O LED pisca a 1 Hz quando o firmware está rodando.
 
 ## Como funciona
 
-- **Núcleo 1** (`acq.c`): dois canais DMA encadeados leem o FIFO do ADC sem
-  parar, em blocos de 1024 amostras. A interrupção de cada bloco faz a
-  decimação por média e enche um buffer de 4096 amostras contíguas. Depois o
-  laço calcula média, RMS, pico e a FFT (janela de Hann) e publica o quadro.
-- **Núcleo 0** (`main.c`): Wi-Fi e um servidor HTTP mínimo sobre o lwIP.
-- **Navegador** (`web/index.html`, embutido no firmware): busca `/data`
-  repetidamente e desenha as duas curvas.
+1. O ADC converte sem parar (`clkdiv = 0`, 500 kS/s) e põe cada resultado no FIFO.
+2. Dois canais DMA encadeados leem o FIFO e enchem, alternadamente, dois buffers
+   de 4096 amostras (8,2 ms cada). Ao terminar, cada canal dispara o outro
+   sozinho, sem buracos entre os blocos.
+3. A interrupção de fim de bloco só reaponta o canal para o início do seu buffer
+   e registra qual buffer ficou pronto.
+4. O laço principal copia o bloco pronto mais recente, confere que o DMA não
+   voltou a escrever nele durante a cópia e envia o quadro pela USB.
 
-O ADC roda sempre a 500 kS/s. A "taxa" escolhida na página é a taxa depois da
-decimação por média (500 kS/s ÷ N), que também serve de filtro anti-aliasing
-simples.
+Cada quadro tem 4096 amostras seguidas. Se a USB não acompanhar os 500 kS/s
+(cerca de 977 KB/s), blocos inteiros deixam de ser enviados; o salto no campo
+`seq` mostra quantos.
 
-## Rotas HTTP
+## Protocolo (USB serial, little-endian)
 
-- `GET /`: página web
-- `GET /data`: último quadro em binário (cabeçalho de 32 bytes + 4096 amostras
-  `uint16` com código ADC ×16 + 2048 amplitudes `float` em A de pico)
-- `GET /cfg?dec=N`: muda a decimação (1 a 1000)
+Só quadros binários são escritos na porta, sem nenhum texto. Cada quadro tem
+8208 bytes:
+
+| Offset | Campo | Tipo | Conteúdo |
+|---|---|---|---|
+| 0 | `magic` | uint32 | `0x43444150` (bytes `PADC`) |
+| 4 | `seq` | uint32 | número do bloco do DMA, desde 1 |
+| 8 | `fs_hz` | uint32 | taxa de amostragem (500000) |
+| 12 | `n` | uint16 | amostras no quadro (4096) |
+| 14 | `reserved` | uint16 | 0 |
+| 16 | amostras | 4096 × uint16 | código bruto do ADC (0 a 4095) |
+
+Para sincronizar, procure `PADC` e leia 8208 bytes a partir dele. As amostras
+nunca passam de 4095 (12 bits), então `PADC` não aparece dentro dos dados, e
+um quadro com algum valor acima de 4095 foi cortado e deve ser descartado
+(acontece se o PC parar de ler por mais de 0,5 s). A taxa em
+baud configurada no PC não importa. A porta precisa ser aberta com DTR ligado
+(padrão do pyserial); sem isso o Pico descarta os quadros.
+
+Conversões no PC:
+
+- tensão no pino: `v = código × 3,3 / 4096`
+- corrente AC: `i = (v − média(v)) / 0,259` (ganho do condicionador: 259 mV/A)
+
+## Teste de vazão
+
+```bash
+pip install pyserial
+python tools/usb_rate_test.py            # procura o Pico sozinho
+python tools/usb_rate_test.py COM5 -t 30 -o captura.bin
+```
+
+Mostra KB/s, quadros/s, blocos pulados e o código mínimo, médio e máximo do
+último quadro. Com `-o`, grava os quadros válidos num arquivo no mesmo formato
+acima.
 
 ## Ajustes
 
-Em `src/acq.h`: `SENS_V_PER_A` (0,075 V/A), `ADC_VREF_V`, `ACQ_N`, `ADC_GPIO`.
-Se mudar a sensibilidade, altere também `SENS` em `web/index.html`.
+Em `src/acq.h`: `ACQ_N` (amostras por quadro), `ADC_GPIO`/`ADC_INPUT`.
+Os buffers da USB ficam em `CMakeLists.txt` (`CFG_TUD_CDC_*`).
