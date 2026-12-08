@@ -103,6 +103,14 @@ python pc/pico_scope.py
   - *Tensão sem a média*: `v − média(v)` do próprio quadro
   - *Corrente*: `(v − offset) / sensibilidade`, com offset fixo (padrão 1,650 V)
     e sensibilidade 0,259 V/A, ambos ajustáveis
+- **Espectro** (gráfico de baixo): espectro de amplitude do sinal exibido,
+  com janela de Hann periódica e FFT de 4096 pontos, de 0 a 90 kHz (ajustável
+  até fs/2). A amplitude é de pico, na unidade do sinal (V ou A): a janela é
+  compensada por `2 / soma(w)`, então uma senoide de amplitude A aparece com
+  altura ≈ A (até 1,4 dB a menos se cair entre dois bins). Escala em dB
+  (re 1 V ou 1 A) ou linear. O painel ao lado mostra Δf e o maior pico acima
+  de 500 Hz. Em `pc/pico_stream.py`, `amplitude_spectrum(x, fs)` faz a mesma
+  conta para usar em análises próprias.
 - **Gravar CSV…** grava *todos* os quadros recebidos enquanto a tela continua
   atualizando. A gravação roda num processo separado; se o disco não
   acompanhar, os quadros perdidos aparecem no status.
@@ -121,7 +129,11 @@ Formato do CSV (uma linha por amostra):
 O CSV é grande: cerca de 134 KB por quadro, ou seja, ~13 MB/s a 95 quadros/s
 (~47 GB por hora). Para ler em Python: `pico_stream.read_csv(caminho)`.
 
-Os números abaixo do gráfico são de um quadro só. A 500 kS/s um quadro dura
+A 500 kS/s, Δf = 122 Hz: com o lóbulo da janela de Hann (±2 bins), o 60 Hz
+e o DC se misturam nos primeiros bins. O espectro é útil a partir de ~500 Hz
+(harmônicas altas, chaveamento, ruído de arco), não para separar o 60 Hz.
+
+Os números do painel são de um quadro só. A 500 kS/s um quadro dura
 8,2 ms, menos de um ciclo de 60 Hz, então média e RMS variam de quadro para
 quadro conforme o trecho capturado.
 

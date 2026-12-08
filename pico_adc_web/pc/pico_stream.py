@@ -45,6 +45,33 @@ class Frame:
         return (self.seq - 1) * len(self.codes)
 
 
+_hann_cache = {}
+
+
+def hann(n: int) -> np.ndarray:
+    """Janela de Hann periódica (divide por n, não n-1): a forma certa para FFT."""
+    w = _hann_cache.get(n)
+    if w is None:
+        w = _hann_cache[n] = 0.5 - 0.5 * np.cos(2 * np.pi * np.arange(n) / n)
+    return w
+
+
+def amplitude_spectrum(x: np.ndarray, fs: float):
+    """Espectro de amplitude de um sinal real com janela de Hann.
+
+    Devolve (f, amp): f em Hz (0 .. fs/2, n/2 + 1 pontos) e amp na unidade de x,
+    em valor de pico (uma senoide de amplitude A aparece com altura ~A no seu
+    bin). A divisão por soma(w) desfaz o ganho coerente da janela (0,5).
+    """
+    n = len(x)
+    w = hann(n)
+    amp = np.abs(np.fft.rfft(x * w)) * (2.0 / w.sum())
+    amp[0] *= 0.5                      # DC não tem a metade negativa
+    if n % 2 == 0:
+        amp[-1] *= 0.5                 # nem Nyquist
+    return np.fft.rfftfreq(n, 1.0 / fs), amp
+
+
 class FrameParser:
     """Acha os quadros no fluxo de bytes. Descarta lixo e quadros cortados."""
 
@@ -126,6 +153,8 @@ class SimSource:
         n0 = (self.seq - 1) * N
         t = (n0 + np.arange(N)) / self.fs
         i = self.amp_a * (np.sin(2 * math.pi * 60 * t) + 0.15 * np.sin(2 * math.pi * 180 * t + 0.4))
+        # componentes de alta frequência para o espectro ter o que mostrar
+        i += 0.03 * np.sin(2 * math.pi * 20_000 * t) + 0.01 * np.sin(2 * math.pi * 47_500 * t)
         v = 1.65 + i * self.sens + self.rng.normal(0, 0.004, N)
         codes = np.clip(np.round(v / ADC_VREF * ADC_FULL), 0, 4095).astype("<u2")
         return HDR.pack(MAGIC, self.seq, self.fs, N, 0) + codes.tobytes()
@@ -266,5 +295,5 @@ def read_csv(path: str):
     return data[:, 0].astype(np.int64), data[:, 1], data[:, 2].astype(np.uint16), data[:, 3]
 
 
-__all__ = ["Frame", "FrameParser", "StreamReader", "CsvRecorder", "SimSource", "SerialSource",
+__all__ = ["Frame", "hann", "amplitude_spectrum", "FrameParser", "StreamReader", "CsvRecorder", "SimSource", "SerialSource",
            "list_ports", "open_source", "read_csv", "SIM_PORT", "N", "ADC_VREF", "ADC_FULL"]
