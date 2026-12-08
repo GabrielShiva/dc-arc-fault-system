@@ -88,6 +88,43 @@ Mostra KB/s, quadros/s, blocos pulados e o código mínimo, médio e máximo do
 último quadro. Com `-o`, grava os quadros válidos num arquivo no mesmo formato
 acima.
 
+## Osciloscópio no PC (`pc/`)
+
+```bash
+pip install -r pc/requirements.txt
+python pc/pico_scope.py
+```
+
+- Escolha a porta do Pico (aparece primeiro na lista) e clique em **Conectar**.
+  Sem placa, use **Simulador (sem placa)**: 60 Hz de 3 A de pico com ruído e
+  alguns blocos pulados.
+- **Exibir:**
+  - *Tensão (com DC)*: `v = código × 3,3 / 4096`, escala fixa de 0 a 3,3 V
+  - *Tensão sem a média*: `v − média(v)` do próprio quadro
+  - *Corrente*: `(v − offset) / sensibilidade`, com offset fixo (padrão 1,650 V)
+    e sensibilidade 0,259 V/A, ambos ajustáveis
+- **Gravar CSV…** grava *todos* os quadros recebidos enquanto a tela continua
+  atualizando. A gravação roda num processo separado; se o disco não
+  acompanhar, os quadros perdidos aparecem no status.
+- **Pausar tela** congela o gráfico (a gravação continua); a barra do
+  matplotlib permite dar zoom.
+
+Formato do CSV (uma linha por amostra):
+
+| Coluna | Conteúdo |
+|---|---|
+| `amostra` | índice absoluto desde o boot do Pico: `(seq − 1) × 4096 + i` |
+| `t_s` | `amostra / fs`; um salto no tempo = blocos que não chegaram |
+| `codigo` | código bruto do ADC (0 a 4095) |
+| `tensao_v` | `codigo × 3,3 / 4096` |
+
+O CSV é grande: cerca de 134 KB por quadro, ou seja, ~13 MB/s a 95 quadros/s
+(~47 GB por hora). Para ler em Python: `pico_stream.read_csv(caminho)`.
+
+Os números abaixo do gráfico são de um quadro só. A 500 kS/s um quadro dura
+8,2 ms, menos de um ciclo de 60 Hz, então média e RMS variam de quadro para
+quadro conforme o trecho capturado.
+
 ## Ajustes
 
 Em `src/acq.h`: `ACQ_N` (amostras por quadro), `ADC_GPIO`/`ADC_INPUT`.
