@@ -5,11 +5,11 @@ import queue
 import re
 import time
 
-from PySide6.QtCore import QTimer, Signal
-from PySide6.QtGui import QFont
+from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QFont, QPainter, QPolygonF
 from PySide6.QtWidgets import (QComboBox, QDoubleSpinBox, QFrame, QGridLayout, QHBoxLayout, QLabel,
-                               QLineEdit, QMessageBox, QPlainTextEdit, QPushButton, QVBoxLayout,
-                               QWidget)
+                               QLineEdit, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea,
+                               QVBoxLayout, QWidget)
 
 import esp_motor as em
 
@@ -45,6 +45,52 @@ def _panel(title, layout):
     v.addWidget(h)
     v.addLayout(layout)
     return fr
+
+
+class LimitBar(QWidget):
+    """Faixa permitida (limites) e a posição atual do eletrodo."""
+
+    def __init__(self):
+        super().__init__()
+        self.setMinimumHeight(46)
+        self.lim = None
+        self.pos = None
+
+    def set(self, lim, pos):
+        if (lim, pos) != (self.lim, self.pos):
+            self.lim, self.pos = lim, pos
+            self.update()
+
+    def paintEvent(self, _ev):
+        qp = QPainter(self)
+        qp.setRenderHint(QPainter.Antialiasing)
+        w, h = self.width(), self.height()
+        mid = 0.0 if self.pos is None else self.pos
+        if self.lim is None:
+            qp.setPen(self.palette().mid().color())
+            qp.drawText(QRectF(0, 0, w, h), Qt.AlignCenter, "limites desligados")
+            return
+        lo, hi = self.lim
+        a, b = min(lo, mid), max(hi, mid)
+        pad = (b - a) * 0.08 or 1.0
+        a, b = a - pad, b + pad
+        x = lambda v: 8 + (v - a) / (b - a) * (w - 16)   # noqa: E731
+        y0 = 16
+        qp.fillRect(QRectF(x(a), y0, x(b) - x(a), 8), QColor("#e6b0aa"))     # fora: vermelho claro
+        qp.fillRect(QRectF(x(lo), y0, x(hi) - x(lo), 8), QColor("#a9dfbf"))  # dentro: verde
+        qp.setPen(QColor("#555"))
+        f = qp.font()
+        f.setPointSizeF(f.pointSizeF() * 0.85)
+        qp.setFont(f)
+        for v in (lo, hi):
+            qp.drawLine(QPointF(x(v), y0 - 3), QPointF(x(v), y0 + 11))
+            qp.drawText(QRectF(x(v) - 40, y0 + 12, 80, 16), Qt.AlignHCenter, f"{v:g}".replace(".", ","))
+        if self.pos is not None:
+            inside = lo <= self.pos <= hi
+            qp.setBrush(QColor("#1f6fb2" if inside else "#d9302c"))
+            qp.setPen(Qt.NoPen)
+            px = x(self.pos)
+            qp.drawPolygon(QPolygonF([QPointF(px, y0 + 8), QPointF(px - 6, y0 - 4), QPointF(px + 6, y0 - 4)]))
 
 
 class MotorTab(QWidget):
@@ -144,10 +190,36 @@ class MotorTab(QWidget):
         g_cfg.addWidget(self.acc, 2, 1)
         g_cfg.addWidget(self.b_acc, 2, 2)
 
+        # ---------------- limites de curso ----------------
+        self.lim_min = QDoubleSpinBox(decimals=3, minimum=-500, maximum=500, singleStep=0.5,
+                                      value=-1.0, suffix=" mm")
+        self.lim_max = QDoubleSpinBox(decimals=3, minimum=-500, maximum=500, singleStep=0.5,
+                                      value=10.0, suffix=" mm")
+        self.b_min_here = QPushButton("= posição atual", clicked=lambda: self._here(self.lim_min))
+        self.b_max_here = QPushButton("= posição atual", clicked=lambda: self._here(self.lim_max))
+        self.b_lim = QPushButton("Aplicar limites", clicked=self.apply_limits)
+        self.b_lim_off = QPushButton("Desligar limites", clicked=lambda: self.send("LIM,OFF"))
+        self.lim_bar = LimitBar()
+        g_lim = QGridLayout()
+        g_lim.addWidget(QLabel("Mínimo"), 0, 0)
+        g_lim.addWidget(self.lim_min, 0, 1)
+        g_lim.addWidget(self.b_min_here, 0, 2)
+        g_lim.addWidget(QLabel("Máximo"), 1, 0)
+        g_lim.addWidget(self.lim_max, 1, 1)
+        g_lim.addWidget(self.b_max_here, 1, 2)
+        g_lim.addWidget(self.b_lim, 2, 1)
+        g_lim.addWidget(self.b_lim_off, 2, 2)
+        g_lim.addWidget(self.lim_bar, 3, 0, 1, 3)
+        note = QLabel("Em relação ao zero. Movimentos com destino fora da faixa são recusados pelo ESP.")
+        note.setWordWrap(True)
+        g_lim.addWidget(note, 4, 0, 1, 3)
+        self.lim_synced = "unset"    # últimos limites copiados do ESP para os campos
+
         left = QVBoxLayout()
         left.addWidget(_panel("Driver", g_drv))
         left.addWidget(_panel("Movimento", g_mov))
         left.addWidget(_panel("Configuração", g_cfg))
+        left.addWidget(_panel("Limites de curso", g_lim))
         left.addStretch()
 
         # ---------------- estado ----------------
@@ -160,7 +232,8 @@ class MotorTab(QWidget):
         g_st.addWidget(self.pos_note, 1, 1)
         for k, (key, text) in enumerate([("drv", "Driver"), ("mp", "Micropasso"),
                                          ("res", "Resolução"), ("vel", "Velocidade"),
-                                         ("acc", "Aceleração"),
+                                         ("acc", "Aceleração"), ("lim", "Limites"),
+                                         ("gap", "Folga até os limites"),
                                          ("fw", "Firmware"), ("last", "Último comando")], start=2):
             self.info[key] = QLabel("–")
             self.info[key].setProperty("class", "v")
@@ -191,8 +264,15 @@ class MotorTab(QWidget):
         cpanel = _panel("Console do ESP32", con)
         right.addWidget(cpanel, 1)
 
+        # coluna da esquerda com rolagem: em telas baixas nada é cortado
+        lw = QWidget()
+        lw.setLayout(left)
+        lscroll = QScrollArea(widgetResizable=True, frameShape=QFrame.NoFrame)
+        lscroll.setWidget(lw)
+        lscroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        lscroll.setMinimumWidth(lw.sizeHint().width() + 20)
         body = QHBoxLayout()
-        body.addLayout(left, 0)
+        body.addWidget(lscroll, 0)
         body.addLayout(right, 1)
         root = QVBoxLayout(self)
         root.addLayout(row)
@@ -320,7 +400,26 @@ class MotorTab(QWidget):
         self.send(text)
 
     def zero(self):
+        if self.st.lim is not None:
+            lo, hi = self.st.lim
+            if QMessageBox.question(
+                    self, "Zerar posição",
+                    f"Os limites ({lo:g} a {hi:g} mm) são em relação ao zero: depois de zerar "
+                    "eles passam a valer a partir da posição atual.\n\nZerar mesmo assim?") \
+                    != QMessageBox.Yes:
+                return
         self.send("ZERO")
+
+    def _here(self, spin):
+        if self.st.pos is not None:
+            spin.setValue(self.st.pos)
+
+    def apply_limits(self):
+        lo, hi = self.lim_min.value(), self.lim_max.value()
+        if not lo < hi:
+            QMessageBox.warning(self, "Limites", "O mínimo deve ser menor que o máximo.")
+            return
+        self.send(f"LIM,{num(lo)},{num(hi)}")
 
     def stop_motion(self):
         if not self.link or self.conn != "busy":
@@ -452,6 +551,15 @@ class MotorTab(QWidget):
                   self.b_vel, self.b_mp, *self.b_jog):
             w.setEnabled(ready)
         self.b_acc.setEnabled(ready and st_new(self.st))
+        has_lim = self.st.lim_known
+        for w in (self.b_lim, self.b_lim_off, self.b_min_here, self.b_max_here):
+            w.setEnabled(ready and has_lim)
+        self.b_lim_off.setEnabled(ready and has_lim and self.st.lim is not None)
+        # passo rápido: desabilita o que o ESP recusaria
+        for s_mm, b in zip(JOG_STEPS, self.b_jog):
+            ok = self.st.pos is None or self.st.allowed(self.st.pos + s_mm)
+            b.setEnabled(ready and ok)
+            b.setToolTip(f"DIST,{num(s_mm)}" + ("" if ok else " (passaria do limite)"))
         self.b_send.setEnabled(connected and c in ("ready", "mute"))
         self.cmd.setEnabled(connected)
         self.b_stop.setEnabled(c == "busy" and self.cur is not None and not self.cur[3])
@@ -471,6 +579,28 @@ class MotorTab(QWidget):
         self.info["vel"].setText("–" if st.vel is None else f"{st.vel:.3f} mm/s")
         self.info["acc"].setText("–" if st.acc is None else
                                  ("sem rampa" if st.acc == 0 else f"{st.acc:g} mm/s²"))
+        if not st.lim_known:
+            self.info["lim"].setText("–" if st.acc is None else "sem suporte neste firmware")
+            self.info["gap"].setText("–")
+        elif st.lim is None:
+            self.info["lim"].setText("desligados")
+            self.info["gap"].setText("–")
+        else:
+            lo, hi = st.lim
+            self.info["lim"].setText(f"{lo:.3f} a {hi:.3f} mm")
+            if st.pos is None:
+                self.info["gap"].setText("–")
+            elif lo <= st.pos <= hi:
+                self.info["gap"].setText(f"↓ {st.pos - lo:.3f} mm · ↑ {hi - st.pos:.3f} mm")
+            else:
+                self.info["gap"].setText("FORA DOS LIMITES")
+        self.info["gap"].setStyleSheet("color: #d9302c" if self.info["gap"].text().startswith("FORA") else "")
+        self.lim_bar.set(st.lim if st.lim_known else None, st.pos)
+        if st.lim_known and st.lim != self.lim_synced:   # mostra nos campos o que o ESP tem
+            self.lim_synced = st.lim
+            if st.lim:
+                self.lim_min.setValue(st.lim[0])
+                self.lim_max.setValue(st.lim[1])
         self.info["fw"].setText("–" if not connected or st.mp is None else
                                 ("com parada (!)" if st.new_fw else "antigo (parada = Ctrl-C)"))
         self.state_changed.emit()

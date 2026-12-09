@@ -199,7 +199,7 @@ A mesma janela tem uma segunda aba, **Motor (ESP32)**, que controla o motor de
 passo do eletrodo pelo ESP32-C3 (`../main.py`, MicroPython). A interface faz o
 mesmo que o mpremote: abre a porta serial do ESP, manda os comandos do
 `main.py` (`EN`, `DIS`, `ZERO`, `DIST,<mm>`, `POS,<mm>`, `VEL,<mm/s>`,
-`MP,<divisor>`, `ACC,<mm/s²>`, `STATUS`) e mostra as respostas. Pico e ESP ficam conectados
+`MP,<divisor>`, `ACC,<mm/s²>`, `LIM,<min>,<max>`, `STATUS`) e mostra as respostas. Pico e ESP ficam conectados
 ao mesmo tempo, cada um na sua porta.
 
 - **Porta do ESP32** e **Conectar**. Feche antes o mpremote: só um programa
@@ -208,8 +208,13 @@ ao mesmo tempo, cada um na sua porta.
 - **Movimento**: distância relativa, posição absoluta, botões de passo rápido
   (±0,1, ±1 e ±5 mm) e **PARAR**.
 - **Configuração**: velocidade, micropasso e aceleração da rampa.
+- **Limites de curso**: mínimo e máximo (com botões para copiar a posição
+  atual), **Aplicar limites**, **Desligar limites** e uma barra com a faixa
+  permitida (verde) e a posição do eletrodo (vermelha se estiver fora). Os
+  botões de passo rápido que passariam do limite ficam desabilitados. Ao
+  zerar a posição com limites ligados, a interface pede confirmação.
 - **Estado do motor**: posição (estimada enquanto se move, seguindo a rampa),
-  driver, micropasso, velocidade, aceleração. A posição também aparece na barra de status, nas
+  driver, micropasso, velocidade, aceleração, limites e a folga até cada um. A posição também aparece na barra de status, nas
   duas abas.
 - **Console**: tudo o que o ESP responde e um campo para comandos livres,
   inclusive encadeados com `;`.
@@ -242,6 +247,17 @@ Os botões só ficam ativos quando o programa está pronto: um comando por vez.
   parou e o resto de uma sequência com `;` é cancelado. A serial é verificada
   a cada ~20 ms de movimento; outros caracteres recebidos durante o movimento
   são ignorados (com aviso).
+- **Limites de curso por software.** `LIM,<min>,<max>` (mm, em relação ao
+  zero) liga os limites; `LIM,OFF` desliga; `LIM` mostra. Um `DIST` ou `POS`
+  cujo destino caia fora da faixa é recusado inteiro, antes de mover
+  (`ERRO: destino ... fora dos limites`), e o resto da sequência é cancelado.
+  Se a posição já estiver fora da faixa (depois de `ZERO` ou de mudar os
+  limites), só são aceitos movimentos que se aproximem dela. Os limites são
+  salvos no `config.json` e aparecem no `STATUS`.
+
+  **Atenção:** os limites são relativos ao zero, e a posição volta a 0 quando
+  o ESP reinicia. Depois de um reinício (ou de um `ZERO`), os limites só
+  valem fisicamente se o zero for feito de novo no mesmo ponto de referência.
 - **Erros não derrubam o programa.** Qualquer erro inesperado num comando
   vira `ERRO: falha inesperada em '...'`, cancela o resto da sequência e o
   programa continua rodando (antes, só valores inválidos eram tratados e
@@ -249,7 +265,8 @@ Os botões só ficam ativos quando o programa está pronto: um comando por vez.
 - Ctrl-C durante um movimento agora também atualiza a posição antes de
   encerrar o programa.
 - Depois de cada linha de comando sai uma linha para a interface:
-  `@ST,<habilitado 0/1>,<posição mm>,<micropasso>,<velocidade mm/s>,<aceleração mm/s²>`.
+  `@ST,<habilitado 0/1>,<posição mm>,<micropasso>,<velocidade mm/s>,<aceleração mm/s²>,<limite mín>,<limite máx>`
+  (limites `-,-` quando desligados).
 
 Com o `main.py` antigo a aba também funciona: o estado é lido das mensagens de
 texto, e o PARAR manda Ctrl-C (o driver é desabilitado e o programa termina;

@@ -51,6 +51,11 @@ PULSO_STEP_US = 5
 
 HABILITADO_INICIAL = True
 
+# Limites de curso por software (mm, em relacao ao zero). None = desligados.
+# Movimentos cujo destino caia fora da faixa sao recusados.
+LIMITE_MIN = None
+LIMITE_MAX = None
+
 # Tabela divisor -> (MS1, MS2, MS3) do A4988
 TABELA_MS = {
     1:  (0, 0, 0),
@@ -73,6 +78,7 @@ def salvar_config():
         "micropasso": MICROPASSO,
         "velocidade": VELOCIDADE,
         "aceleracao": ACELERACAO,
+        "limites": [LIMITE_MIN, LIMITE_MAX] if limites_ativos() else None,
         "sentido": SENTIDO_PADRAO,
         "habilitado": habilitado,
     }
@@ -86,6 +92,7 @@ def salvar_config():
 def carregar_config():
     """Carrega configuracoes de arquivo JSON."""
     global MICROPASSO, VELOCIDADE, ACELERACAO, SENTIDO_PADRAO, HABILITADO_INICIAL
+    global LIMITE_MIN, LIMITE_MAX
     try:
         with open(ARQUIVO_CONFIG, "r") as f:
             cfg = json.load(f)
@@ -101,6 +108,11 @@ def carregar_config():
         a = cfg.get("aceleracao", ACELERACAO)
         if isinstance(a, (int, float)) and (a == 0 or ACELERACAO_MIN <= a <= ACELERACAO_MAX):
             ACELERACAO = float(a)
+
+        lim = cfg.get("limites")
+        if (isinstance(lim, list) and len(lim) == 2
+                and all(isinstance(x, (int, float)) for x in lim) and lim[0] < lim[1]):
+            LIMITE_MIN, LIMITE_MAX = float(lim[0]), float(lim[1])
 
         s = cfg.get("sentido", SENTIDO_PADRAO)
         if s in (0, 1):
@@ -186,6 +198,29 @@ def validar_velocidade(v):
     return intervalo >= 2 * PULSO_STEP_US + 20
 
 
+def limites_ativos():
+    return LIMITE_MIN is not None and LIMITE_MAX is not None
+
+
+def destino_permitido(alvo_mm):
+    """Confere o destino contra os limites. Devolve True se pode mover.
+    Se a posicao atual ja esta fora da faixa (por exemplo depois de ZERO ou
+    de mudar os limites), so aceita movimentos que voltem em direcao a ela
+    sem passar do outro lado."""
+    if not limites_ativos():
+        return True
+    if LIMITE_MIN <= alvo_mm <= LIMITE_MAX:
+        return True
+    # destino fora da faixa: so se ja estiver fora e o movimento aproximar
+    p = posicao_mm
+    if p < alvo_mm < LIMITE_MIN or LIMITE_MAX < alvo_mm < p:
+        print("AVISO: posicao fora dos limites; o movimento aproxima da faixa.")
+        return True
+    print("ERRO: destino %.4f mm fora dos limites (%.4f a %.4f mm). Movimento recusado."
+          % (alvo_mm, LIMITE_MIN, LIMITE_MAX))
+    return False
+
+
 def zerar_posicao():
     """Define a posicao atual como origem (0.0 mm)."""
     global posicao_mm
@@ -256,6 +291,11 @@ def mover(distancia_mm):
         return
 
     sinal = 1 if distancia_mm > 0 else -1
+    # destino real (depois de arredondar para micropassos inteiros)
+    if not destino_permitido(posicao_mm + sinal * round(abs(distancia_mm) * micropassos_mm)
+                             / micropassos_mm):
+        interrompido = True        # cancela o resto da sequencia
+        return
     if sinal > 0:
         direcao.value(SENTIDO_PADRAO)
     else:
@@ -375,13 +415,24 @@ def mostrar_status():
     else:
         print("Aceleracao: sem rampa")
     print("Intervalo entre pulsos: %d us" % intervalo_step_us)
+    if limites_ativos():
+        print("Limites: %.4f a %.4f mm" % (LIMITE_MIN, LIMITE_MAX))
+        if not LIMITE_MIN <= posicao_mm <= LIMITE_MAX:
+            print("AVISO: a posicao atual esta fora dos limites.")
+    else:
+        print("Limites: desligados")
 
 
 def status_maquina():
     """Linha para a interface do PC (nao precisa ser lida por pessoas):
-    @ST,<habilitado 0/1>,<posicao mm>,<micropasso>,<velocidade mm/s>,<aceleracao mm/s2>"""
-    print("@ST,%d,%.4f,%d,%.3f,%.1f"
-          % (1 if habilitado else 0, posicao_mm, MICROPASSO, VELOCIDADE, ACELERACAO))
+    @ST,<habilitado 0/1>,<posicao mm>,<micropasso>,<velocidade mm/s>,<aceleracao mm/s2>,
+        <limite min mm>,<limite max mm>   (limites: "-" quando desligados)"""
+    if limites_ativos():
+        lim = "%.4f,%.4f" % (LIMITE_MIN, LIMITE_MAX)
+    else:
+        lim = "-,-"
+    print("@ST,%d,%.4f,%d,%.3f,%.1f,%s"
+          % (1 if habilitado else 0, posicao_mm, MICROPASSO, VELOCIDADE, ACELERACAO, lim))
 
 
 def mostrar_ajuda():
@@ -395,6 +446,8 @@ def mostrar_ajuda():
     print("MP,<ms1>,<ms2>,<ms3>  micropasso pelos pinos MS (ex: MP,1,0,0)")
     print("VEL,<mm/s>            define a velocidade")
     print("ACC,<mm/s2>           define a aceleracao da rampa (0 = sem rampa)")
+    print("LIM,<min>,<max>       limites de curso em mm (em relacao ao zero)")
+    print("LIM,OFF               desliga os limites; LIM sozinho mostra os atuais")
     print("STATUS                mostra configuracao e posicao")
     print("HELP                  mostra esta ajuda")
     print("Use ';' para encadear: ZERO;DIST,15;POS,0")
@@ -404,7 +457,7 @@ def mostrar_ajuda():
 
 
 def executar(comando):
-    global VELOCIDADE, ACELERACAO
+    global VELOCIDADE, ACELERACAO, LIMITE_MIN, LIMITE_MAX
 
     # Um CARACTERE_PARADA que chegou depois do fim do movimento fica no
     # comeco da proxima linha: e ignorado.
@@ -491,6 +544,34 @@ def executar(comando):
             print("OK: aceleracao %.1f mm/s2" % a)
         else:
             print("OK: aceleracao 0 (sem rampa)")
+
+    elif nome == "LIM":
+        if len(args) == 0:
+            if limites_ativos():
+                print("Limites: %.4f a %.4f mm" % (LIMITE_MIN, LIMITE_MAX))
+            else:
+                print("Limites: desligados")
+            return
+        if len(args) == 1 and args[0] == "OFF":
+            LIMITE_MIN = LIMITE_MAX = None
+            salvar_config()
+            print("OK: limites desligados")
+            return
+        if len(args) != 2:
+            print("ERRO: uso -> LIM,<min>,<max> ou LIM,OFF")
+            return
+        a, b = float(args[0]), float(args[1])
+        if not (abs(a) < 1e6 and abs(b) < 1e6):     # recusa nan e inf
+            print("ERRO: limites invalidos.")
+            return
+        if not a < b:
+            print("ERRO: o limite minimo deve ser menor que o maximo.")
+            return
+        LIMITE_MIN, LIMITE_MAX = a, b
+        salvar_config()
+        print("OK: limites %.4f a %.4f mm" % (a, b))
+        if not a <= posicao_mm <= b:
+            print("AVISO: a posicao atual (%.4f mm) esta fora dos limites." % posicao_mm)
 
     elif nome == "STATUS":
         mostrar_status()

@@ -86,7 +86,18 @@ class MotorState:
         self.vel = None
         self.res = None
         self.acc = None              # None = firmware sem rampa
+        self.lim = None              # (min, max) ou None
+        self.lim_known = False       # o firmware informou os limites (tem LIM)
         self.new_fw = False          # já chegou alguma linha @ST
+
+    def allowed(self, target: float) -> bool:
+        """Mesma regra do firmware: destino dentro dos limites, ou fora mas
+        aproximando da faixa quando a posição atual já está fora."""
+        if self.lim is None or self.pos is None:
+            return True
+        lo, hi = self.lim
+        p = self.pos
+        return lo <= target <= hi or p < target < lo or hi < target < p
 
     def parse(self, line: str) -> bool:
         """Atualiza o estado com uma linha recebida; True se algo mudou."""
@@ -97,6 +108,9 @@ class MotorState:
                 self.enabled, self.pos, self.mp, self.vel = h == "1", float(p), int(m), float(v)
                 if len(f) > 4:
                     self.acc = float(f[4])
+                if len(f) > 6:
+                    self.lim_known = True
+                    self.lim = None if f[5] == "-" else (float(f[5]), float(f[6]))
                 self.new_fw = True
                 self.res = 360 / 1.8 * self.mp / 2.0     # mesmo cálculo do firmware
                 return True
@@ -105,6 +119,11 @@ class MotorState:
         changed = False
         if "Aceleracao: sem rampa" in line or "OK: aceleracao 0 (sem rampa)" in line:
             self.acc, changed = 0.0, True
+        m = re.search(r"(?:Limites:|OK: limites) (-?[\d.]+) a (-?[\d.]+) mm", line)
+        if m:
+            self.lim, self.lim_known, changed = (float(m.group(1)), float(m.group(2))), True, True
+        elif "Limites: desligados" in line or "OK: limites desligados" in line:
+            self.lim, self.lim_known, changed = None, True, True
         if "Driver: HABILITADO" in line or "OK: driver habilitado" in line:
             self.enabled, changed = True, True
         elif "Driver: DESABILITADO" in line or "OK: driver desabilitado" in line \
@@ -169,6 +188,7 @@ class EspSim:
         self.out = bytearray()
         self.line = ""
         self.enabled, self.pos, self.mp, self.vel, self.acc = True, 0.0, 16, 2.0, 20.0
+        self.lim = None
         self.pending = []
         self.move = None             # (t0, duração, pos0, sentido, x(t), v(t))
         self.repl = False
@@ -197,7 +217,8 @@ class EspSim:
     def _st(self):
         if self.old:
             return
-        self._p("@ST,%d,%.4f,%d,%.3f,%.1f" % (self.enabled, self.pos, self.mp, self.vel, self.acc))
+        lim = "%.4f,%.4f" % self.lim if self.lim else "-,-"
+        self._p("@ST,%d,%.4f,%d,%.3f,%.1f,%s" % (self.enabled, self.pos, self.mp, self.vel, self.acc, lim))
 
     def _status(self):
         self._p("--- STATUS ---")
@@ -209,6 +230,8 @@ class EspSim:
         if not self.old:
             self._p("Aceleracao: %.1f mm/s2" % self.acc if self.acc else "Aceleracao: sem rampa")
         self._p("Intervalo entre pulsos: %d us" % int(1e6 / (self.vel * self.res)))
+        if not self.old:
+            self._p("Limites: %.4f a %.4f mm" % self.lim if self.lim else "Limites: desligados")
 
     def write(self, data: bytes):
         with self.lock:
@@ -250,10 +273,12 @@ class EspSim:
         self.pending = []
 
     def _run(self):
-        if self.aborted and self.pending:
-            self._p("Sequencia cancelada.")
-            self.pending = []
-        while self.pending and not self.move:
+        while True:
+            if self.aborted and self.pending:
+                self._p("Sequencia cancelada.")
+                self.pending = []
+            if not self.pending or self.move:
+                break
             self._exec(self.pending.pop(0))
         if not self.move:
             self._st()
@@ -281,6 +306,8 @@ class EspSim:
                     self._p("ERRO: driver desabilitado. Use EN antes de mover.")
                 elif d == 0:
                     self._p("Distancia zero.")
+                elif not self._lim_ok(self.pos + round(d * self.res) / self.res):
+                    self.aborted = True
                 else:
                     passos = round(abs(d) * self.res)
                     d = (passos / self.res) * (1 if d > 0 else -1)
@@ -312,6 +339,19 @@ class EspSim:
                     return
                 self.acc = a
                 self._p("OK: aceleracao %.1f mm/s2" % a if a else "OK: aceleracao 0 (sem rampa)")
+            elif name == "LIM" and not self.old:
+                if not args:
+                    self._p("Limites: %.4f a %.4f mm" % self.lim if self.lim else "Limites: desligados")
+                elif args == ["OFF"]:
+                    self.lim = None
+                    self._p("OK: limites desligados")
+                else:
+                    a, b = float(args[0]), float(args[1])
+                    if not a < b:
+                        self._p("ERRO: o limite minimo deve ser menor que o maximo.")
+                        return
+                    self.lim = (a, b)
+                    self._p("OK: limites %.4f a %.4f mm" % (a, b))
             elif name == "STATUS":
                 self._status()
             elif name == "HELP":
@@ -320,6 +360,20 @@ class EspSim:
                 self._p("ERRO: comando desconhecido '%s'. Digite HELP." % name)
         except (ValueError, IndexError):
             self._p("ERRO: valor numerico invalido em '%s'." % cmd.strip())
+
+    def _lim_ok(self, alvo):
+        if not self.lim or self.old:
+            return True
+        lo, hi = self.lim
+        p = self.pos
+        if lo <= alvo <= hi:
+            return True
+        if p < alvo < lo or hi < alvo < p:
+            self._p("AVISO: posicao fora dos limites; o movimento aproxima da faixa.")
+            return True
+        self._p("ERRO: destino %.4f mm fora dos limites (%.4f a %.4f mm). Movimento recusado."
+                % (alvo, lo, hi))
+        return False
 
     def _stop_move(self):
         """"!": desacelera a partir da velocidade atual (sem rampa: para já)."""
