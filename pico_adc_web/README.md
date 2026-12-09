@@ -135,6 +135,13 @@ curva, use os botões ◀ ▶ ou, com o controle selecionado, as teclas ← → 
 
 ### Exibição
 
+A interface usa um tema escuro próprio (`pc/theme.py`): fundo quadriculado,
+blocos com borda âmbar, fonte monoespaçada (a primeira instalada entre
+JetBrains Mono, Cascadia Mono, Fira Code, Consolas…) e gráficos nas mesmas
+cores. Sinal em âmbar, espectro e linha do tempo em ciano; comandos do motor
+em verde (ou vermelho, se deram erro).
+
+
 - *Tensão (com DC)*: `v = código × 3,3 / 4096`, escala fixa de 0 a 3,3 V
 - *Tensão sem a média*: `v − média(v)` do próprio quadro
 - *Corrente*: `(v − offset) / sensibilidade`, com offset fixo (padrão 1,650 V)

@@ -43,6 +43,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import esp_motor as em  # noqa: E402
 import pico_stream as ps  # noqa: E402
 from motor_tab import MotorTab  # noqa: E402
+import theme  # noqa: E402
 
 MODES = ["Tensão (com DC)", "Tensão sem a média", "Corrente"]
 UNITS = ["V", "V", "A"]
@@ -51,13 +52,9 @@ PEAK_MIN_HZ = 500               # o maior pico é procurado acima disto (fora do
 TIMELINE_POINTS = 3000          # pontos desenhados na linha do tempo (envoltória)
 
 CSS = """
-QFrame#panel { border: 1px solid palette(mid); border-radius: 8px; }
-QLabel[class="h"] { font-weight: 600; font-size: 13px; }
-QLabel[class="v"] { font-size: 15px; font-weight: 600; }
-QLabel[class="title"] { font-size: 15px; font-weight: 600; }
-QLabel#capstate[state="rec"] { color: #e8251a; font-weight: 700; }
-QLabel#capstate[state="pause"] { color: #e69500; font-weight: 700; }
-"""
+QLabel#capstate[state="rec"] { color: {red}; font-weight: 700; }
+QLabel#capstate[state="pause"] { color: {yellow}; font-weight: 700; }
+""".replace("{red}", theme.RED).replace("{yellow}", theme.YELLOW)
 
 
 def fmt_si(x, unit):
@@ -150,7 +147,7 @@ class Timeline:
         ax.cla()
         ax.grid(True, alpha=0.3)
         ax.set_yticks([])
-        ax.text(0.5, 0.5, msg, transform=ax.transAxes, ha="center", va="center", color="0.4")
+        ax.text(0.5, 0.5, msg, transform=ax.transAxes, ha="center", va="center", color=theme.MUTED)
         self.cursor = None
         self.canvas.draw_idle()
 
@@ -170,13 +167,13 @@ class Timeline:
             gaps = np.nonzero(dt > max(5 * float(np.median(dt)), 0.05))[0] + 1
             t = np.insert(np.asarray(t, dtype=float), gaps, np.nan)
             y = np.insert(np.asarray(y, dtype=float), gaps, np.nan)
-        ax.plot(t, y, lw=0.8, color="#1f6fb2")
+        ax.plot(t, y, lw=0.8, color=theme.CYAN)
         for a, b in pauses:
-            ax.axvspan(a, b, color="0.6", alpha=0.35, lw=0)
+            ax.axvspan(a, b, color="#3a3a42", alpha=0.6, lw=0)
         self.draw_events(events)
         ax.set_xlim(0, max(duration, 1e-3))
         ax.set_ylim(0, max(float(np.nanmax(y)) * 1.15, 1e-6) if len(y) else 1)
-        self.cursor = ax.axvline(cursor_t if cursor_t is not None else 0, color="#e8251a", lw=1.2)
+        self.cursor = ax.axvline(cursor_t if cursor_t is not None else 0, color=theme.ACCENT, lw=1.2)
         self.cursor.set_visible(cursor_t is not None)
         self.canvas.draw_idle()
 
@@ -188,9 +185,9 @@ class Timeline:
             x = a if a is not None else b
             if x is None:
                 continue
-            color = "#c0392b" if res in ("erro", "interrompido") else "#2a9d4b"
+            color = theme.RED if res in ("erro", "interrompido") else theme.GREEN
             if a is not None and b is not None and b - a > 0.02:
-                ax.axvspan(a, b, color=color, alpha=0.15, lw=0)
+                ax.axvspan(a, b, color=color, alpha=0.12, lw=0)
             ax.axvline(x, color=color, lw=0.9, ls="--")
             if named:
                 ax.text(x, 0.97, " " + cmd, transform=ax.get_xaxis_transform(), rotation=90,
@@ -265,7 +262,7 @@ class Scope(QMainWindow):
         row2.addWidget(self.b_export)
 
         # ================= gráfico de tempo =================
-        self.tplot = LivePlot(self, "#1f6fb2", "tempo no quadro (ms)")
+        self.tplot = LivePlot(self, theme.ACCENT, "tempo no quadro (ms)")
         self.t_title = label("Sinal", "title")
         tbox = QVBoxLayout()
         tbox.addWidget(self.t_title)
@@ -320,7 +317,7 @@ class Scope(QMainWindow):
         panel1 = self.panel(p1)
 
         # ================= gráfico do espectro =================
-        self.splot = LivePlot(self, "#c2571a", "frequência (kHz)")
+        self.splot = LivePlot(self, theme.CYAN, "frequência (kHz)")
         self.s_title = label("Espectro", "title")
         sbox = QVBoxLayout()
         sbox.addWidget(self.s_title)
@@ -376,9 +373,9 @@ class Scope(QMainWindow):
 
         # ================= montagem =================
         grid = QGridLayout()
-        grid.addLayout(tbox, 0, 0)
+        grid.addWidget(self.block(tbox), 0, 0)
         grid.addWidget(panel1, 0, 1)
-        grid.addLayout(sbox, 1, 0)
+        grid.addWidget(self.block(sbox), 1, 0)
         grid.addWidget(panel2, 1, 1)
         grid.setColumnStretch(0, 1)
         grid.setColumnMinimumWidth(1, 300)
@@ -388,7 +385,7 @@ class Scope(QMainWindow):
         root.addLayout(row1)
         root.addLayout(row2)
         root.addLayout(grid, 1)
-        root.addLayout(tl)
+        root.addWidget(self.block(tl))
         w = QWidget()
         w.setLayout(root)
         self.motor = MotorTab()
@@ -396,8 +393,8 @@ class Scope(QMainWindow):
         self.motor.command_started.connect(self.on_motor_started)
         self.motor.command_finished.connect(self.on_motor_finished)
         self.tabs = QTabWidget()
-        self.tabs.addTab(w, "Aquisição (Pico)")
-        self.tabs.addTab(self.motor, "Motor (ESP32)")
+        self.tabs.addTab(theme.on_grid(w), "Aquisição (Pico)")
+        self.tabs.addTab(theme.on_grid(self.motor), "Motor (ESP32)")
         self.setCentralWidget(self.tabs)
         self.status = QLabel("Desconectado.")
         self.side_status = QLabel("")
@@ -417,15 +414,27 @@ class Scope(QMainWindow):
         self.slow.start()
 
     @staticmethod
-    def panel(layout):
-        # Com rolagem: em telas baixas (notebook) o conteúdo não é cortado.
+    def block(layout):
+        """Bloco com borda (sem rolagem), para os gráficos."""
         fr = QFrame(objectName="panel")
         fr.setLayout(layout)
+        return fr
+
+    @staticmethod
+    def panel(layout):
+        # Com rolagem: em telas baixas (notebook) o conteúdo não é cortado.
+        # A rolagem fica dentro da borda do bloco.
+        inner = QWidget()
+        inner.setLayout(layout)
         sc = QScrollArea(widgetResizable=True, frameShape=QFrame.NoFrame)
-        sc.setWidget(fr)
-        sc.setMinimumWidth(300)
+        sc.setWidget(inner)
         sc.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        return sc
+        fr = QFrame(objectName="panel")
+        fr.setMinimumWidth(320)
+        box = QVBoxLayout(fr)
+        box.setContentsMargins(1, 4, 3, 4)
+        box.addWidget(sc)
+        return fr
 
     # ------------------------------------------------------------------ estado dos botões
     def update_buttons(self):
@@ -904,6 +913,7 @@ class Scope(QMainWindow):
 
 def main():
     app = QApplication(sys.argv)
+    theme.apply(app)
     w = Scope()
     w.show()
     sys.exit(app.exec())

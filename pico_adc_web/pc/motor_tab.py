@@ -12,21 +12,26 @@ from PySide6.QtWidgets import (QComboBox, QDoubleSpinBox, QFrame, QGridLayout, Q
                                QVBoxLayout, QWidget)
 
 import esp_motor as em
+import theme
 
 JOG_STEPS = (-5.0, -1.0, -0.1, 0.1, 1.0, 5.0)     # mm
 HELLO_TIMEOUT_S = 2.5                            # espera pelo primeiro prompt
 
 CSS = """
-QLabel#pos { font-size: 30px; font-weight: 700; }
-QLabel#mstate[state="ready"] { color: #1a8a3a; font-weight: 700; }
-QLabel#mstate[state="busy"] { color: #e69500; font-weight: 700; }
-QLabel#mstate[state="bad"] { color: #e8251a; font-weight: 700; }
-QPushButton#stop { background: #d9302c; color: white; font-weight: 700; padding: 8px 18px; }
-QFrame#pconf { background: #fff4d6; border: 1px solid #e69500; border-radius: 4px; }
-QFrame#pconf QLabel { color: #5a3d00; }
-QLabel#pnote[warn="true"] { color: #d9302c; font-weight: 700; }
-QPushButton#stop:disabled { background: palette(button); color: palette(mid); }
+QLabel#pos { font-size: 30px; font-weight: 700; color: ACCENT; }
+QLabel#mstate[state="ready"] { color: GREEN; font-weight: 700; }
+QLabel#mstate[state="busy"] { color: YELLOW; font-weight: 700; }
+QLabel#mstate[state="bad"] { color: RED; font-weight: 700; }
+QPushButton#stop { background: #8f1f1a; color: white; font-weight: 700; padding: 8px 18px;
+                   border: 1px solid RED; }
+QPushButton#stop:hover { background: #b3261f; }
+QPushButton#stop:disabled { background: #2a1513; color: #a06a66; border-color: #6a2a26; }
+QFrame#pconf { background: #241a08; border: 1px solid YELLOW; border-radius: 8px; }
+QFrame#pconf QLabel { color: YELLOW; background: transparent; }
+QLabel#pnote[warn="true"] { color: RED; font-weight: 700; }
 """
+for _k in ("ACCENT", "GREEN", "YELLOW", "RED"):
+    CSS = CSS.replace(_k, getattr(theme, _k))
 
 
 def num(v: float) -> str:
@@ -79,9 +84,12 @@ class LimitBar(QWidget):
         a, b = a - pad, b + pad
         x = lambda v: 8 + (v - a) / (b - a) * (w - 16)   # noqa: E731
         y0 = 16
-        qp.fillRect(QRectF(x(a), y0, x(b) - x(a), 8), QColor("#e6b0aa"))     # fora: vermelho claro
-        qp.fillRect(QRectF(x(lo), y0, x(hi) - x(lo), 8), QColor("#a9dfbf"))  # dentro: verde
-        qp.setPen(QColor("#555"))
+        out, inn = QColor(theme.RED), QColor(theme.GREEN)
+        out.setAlpha(70)
+        inn.setAlpha(110)
+        qp.fillRect(QRectF(x(a), y0, x(b) - x(a), 8), out)      # fora: vermelho
+        qp.fillRect(QRectF(x(lo), y0, x(hi) - x(lo), 8), inn)   # dentro: verde
+        qp.setPen(QColor(theme.MUTED))
         f = qp.font()
         f.setPointSizeF(f.pointSizeF() * 0.85)
         qp.setFont(f)
@@ -90,7 +98,7 @@ class LimitBar(QWidget):
             qp.drawText(QRectF(x(v) - 40, y0 + 12, 80, 16), Qt.AlignHCenter, f"{v:g}".replace(".", ","))
         if self.pos is not None:
             inside = lo <= self.pos <= hi
-            qp.setBrush(QColor("#1f6fb2" if inside else "#d9302c"))
+            qp.setBrush(QColor(theme.ACCENT if inside else theme.RED))
             qp.setPen(Qt.NoPen)
             px = x(self.pos)
             qp.drawPolygon(QPolygonF([QPointF(px, y0 + 8), QPointF(px - 6, y0 - 4), QPointF(px + 6, y0 - 4)]))
@@ -330,7 +338,7 @@ class MotorTab(QWidget):
         self.link.start()
         self.todo.clear()
         self.cur = None
-        self.log(f"Conectado a {em.port_device(name)}.", "#666")
+        self.log(f"Conectado a {em.port_device(name)}.", theme.MUTED)
         self.hello()
 
     def hello(self):
@@ -352,7 +360,7 @@ class MotorTab(QWidget):
             self.link.join(1.0)
             self.link = None
         self.conn = "off"
-        self.log(msg, "#666")
+        self.log(msg, theme.MUTED)
         self.update_ui()
 
     def restart_program(self):
@@ -376,7 +384,7 @@ class MotorTab(QWidget):
         self.conn = "hello"
         self.t_hello = time.perf_counter() + 2.0      # o boot do MicroPython demora
         self.cur = ["", self.t_hello, [], True]
-        self.log("Ctrl-C, Ctrl-D: reiniciando o programa…", "#666")
+        self.log("Ctrl-C, Ctrl-D: reiniciando o programa…", theme.MUTED)
         self.update_ui()
 
     # ------------------------------------------------------------------ comandos
@@ -396,7 +404,7 @@ class MotorTab(QWidget):
         self.conn = "busy"
         self.move_est = self._estimate(text, t0)
         if not internal:
-            self.log(f"» {text}", "#1f6fb2")
+            self.log(f"» {text}", theme.CYAN)
             self.info["last"].setText(text)
             self.command_started.emit(text, t0)
         self.link.send_line(text)
@@ -470,11 +478,11 @@ class MotorTab(QWidget):
                                      lambda t: max(vc - a * t, 0.0))
                 else:
                     self.move_est = (now, 0.0, p, sg, lambda t: 0.0, lambda t: 0.0)
-            self.log("PARAR (!)", "#d9302c")
+            self.log("PARAR (!)", theme.RED)
         else:
             self.link.send_raw(em.CTRL_C)
             self.log("PARAR (Ctrl-C): o firmware antigo encerra o programa e desabilita o driver. "
-                     "Use Reiniciar programa.", "#d9302c")
+                     "Use Reiniciar programa.", theme.RED)
 
     # ------------------------------------------------------------------ recepção
     def poll(self):
@@ -504,7 +512,7 @@ class MotorTab(QWidget):
             self.conn = "mute"
             self.cur = None
             self.log("O programa não respondeu. Se o main.py não estiver rodando, clique em "
-                     "Reiniciar programa.", "#d9302c")
+                     "Reiniciar programa.", theme.RED)
             changed = True
         if changed or self.move_est:
             self.update_ui()
@@ -513,8 +521,8 @@ class MotorTab(QWidget):
         self.st.parse(ln)
         if ln.startswith("@"):
             return                                 # linha para a máquina: não vai ao console
-        color = "#d9302c" if ln.startswith("ERRO") or "interrompido" in ln else (
-            "#b07000" if ln.startswith("AVISO") else None)
+        color = theme.RED if ln.startswith("ERRO") or "interrompido" in ln else (
+            theme.YELLOW if ln.startswith("AVISO") else None)
         self.log(ln, color)
         if self.cur:
             self.cur[2].append(ln)
@@ -549,7 +557,7 @@ class MotorTab(QWidget):
         self.conn = "repl"
         self.log("O ESP está no REPL do MicroPython (>>>): o main.py não está rodando. Clique em "
                  "Reiniciar programa. Se ele continuar no REPL, grave o programa no ESP com: "
-                 "mpremote cp main.py :main.py", "#d9302c")
+                 "mpremote cp main.py :main.py", theme.RED)
 
     # ------------------------------------------------------------------ tela
     def log(self, text, color=None):
@@ -657,7 +665,7 @@ class MotorTab(QWidget):
                 self.info["gap"].setText(f"↓ {st.pos - lo:.3f} mm · ↑ {hi - st.pos:.3f} mm")
             else:
                 self.info["gap"].setText("FORA DOS LIMITES")
-        self.info["gap"].setStyleSheet("color: #d9302c" if self.info["gap"].text().startswith("FORA") else "")
+        self.info["gap"].setStyleSheet(f"color: {theme.RED}" if self.info["gap"].text().startswith("FORA") else "")
         self.lim_bar.set(st.lim if st.lim_known else None, st.pos)
         if st.lim_known and st.lim != self.lim_synced:   # mostra nos campos o que o ESP tem
             self.lim_synced = st.lim
