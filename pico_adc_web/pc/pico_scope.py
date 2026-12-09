@@ -285,8 +285,15 @@ class Scope(QMainWindow):
                                      value=1.650, suffix=" V")
         self.sens = QDoubleSpinBox(decimals=4, minimum=0.001, maximum=10.0, singleStep=0.001,
                                    value=0.259, suffix=" V/A")
-        self.offset.valueChanged.connect(lambda *_: self.on_mode())
-        self.sens.valueChanged.connect(lambda *_: self.on_mode())
+        # calibração guardada entre execuções (gravada a cada mudança)
+        self.offset.setValue(self.settings.value("corrente/offset_v", 1.650, type=float))
+        self.sens.setValue(self.settings.value("corrente/sensibilidade_v_a", 0.259, type=float))
+        for w in (self.offset, self.sens):
+            w.setToolTip("Calibração: fica guardada para a próxima vez que a interface abrir")
+        self.offset.valueChanged.connect(
+            lambda v: (self.settings.setValue("corrente/offset_v", v), self.on_mode()))
+        self.sens.valueChanged.connect(
+            lambda v: (self.settings.setValue("corrente/sensibilidade_v_a", v), self.on_mode()))
         params = QFormLayout()
         params.addRow("Offset da corrente", self.offset)
         params.addRow("Sensibilidade", self.sens)

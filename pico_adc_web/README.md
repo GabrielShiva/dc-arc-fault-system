@@ -138,7 +138,11 @@ curva, use os botões ◀ ▶ ou, com o controle selecionado, as teclas ← → 
 - *Tensão (com DC)*: `v = código × 3,3 / 4096`, escala fixa de 0 a 3,3 V
 - *Tensão sem a média*: `v − média(v)` do próprio quadro
 - *Corrente*: `(v − offset) / sensibilidade`, com offset fixo (padrão 1,650 V)
-  e sensibilidade 0,259 V/A, ambos ajustáveis
+  e sensibilidade 0,259 V/A, ambos ajustáveis. Os valores calibrados ficam
+  guardados (QSettings do usuário) e voltam na próxima vez que a interface
+  abrir. Para calibrar o offset, sem corrente, copie a *Média no quadro*; a
+  sensibilidade é a variação da tensão média dividida por uma corrente
+  conhecida.
 - **Espectro**: espectro de amplitude do sinal exibido, com janela de Hann
   periódica e FFT de 4096 pontos, de 0 a 90 kHz (ajustável até fs/2). A
   amplitude é de pico, na unidade do sinal (V ou A): a janela é compensada por
