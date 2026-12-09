@@ -1,8 +1,16 @@
 from machine import Pin
 from time import sleep_us, sleep_ms
 import json
+import select
+import sys
 
 ARQUIVO_CONFIG = "config.json"
+
+# Byte que interrompe um movimento em andamento (enviado sozinho, sem Enter).
+# Ctrl-C tambem para, mas encerra o programa.
+CARACTERE_PARADA = "!"
+# Durante o movimento a serial e verificada mais ou menos a cada tantos ms.
+INTERVALO_VERIFICACAO_MS = 20
 
 # ==========================================
 # CONFIGURACOES DO SISTEMA
@@ -112,6 +120,11 @@ habilitado = False
 micropassos_mm = 0.0
 intervalo_step_us = 0
 posicao_mm = 0.0       # <--- NOVO: rastreia a posicao atual em mm
+interrompido = False   # o ultimo movimento foi parado com CARACTERE_PARADA
+
+# Leitura da serial sem bloquear, usada durante o movimento
+_entrada = select.poll()
+_entrada.register(sys.stdin, select.POLLIN)
 
 
 # ==========================================
@@ -170,8 +183,25 @@ def zerar_posicao():
 # MOVIMENTO
 # ==========================================
 
+def parada_pedida():
+    """Le o que chegou pela serial durante o movimento. Devolve True se veio
+    CARACTERE_PARADA; qualquer outra coisa e descartada (avisa no fim)."""
+    global _descartados
+    pedido = False
+    while _entrada.poll(0):
+        c = sys.stdin.read(1)
+        if c == CARACTERE_PARADA:
+            pedido = True
+        else:
+            _descartados += 1
+    return pedido
+
+
+_descartados = 0
+
+
 def mover(distancia_mm):
-    global posicao_mm
+    global posicao_mm, interrompido, _descartados
 
     if not habilitado:
         print("ERRO: driver desabilitado. Use EN antes de mover.")
@@ -199,17 +229,34 @@ def mover(distancia_mm):
     sleep_us(10)  # estabilizacao do DIR
 
     restante = intervalo_step_us - PULSO_STEP_US
+    # verifica a serial a cada 'bloco' passos (~INTERVALO_VERIFICACAO_MS)
+    bloco = max(1, (INTERVALO_VERIFICACAO_MS * 1000) // max(intervalo_step_us, 1))
+    _descartados = 0
+    feitos = 0
 
-    for i in range(passos):
-        step.value(1)
-        sleep_us(PULSO_STEP_US)
-        step.value(0)
-        if restante > 0:
-            sleep_us(restante)
+    try:
+        for i in range(passos):
+            if i % bloco == 0 and i and parada_pedida():
+                break
+            step.value(1)
+            sleep_us(PULSO_STEP_US)
+            step.value(0)
+            feitos += 1
+            if restante > 0:
+                sleep_us(restante)
+    finally:
+        # Atualiza a posicao usando o deslocamento real executado (tambem se
+        # o movimento for parado, inclusive por Ctrl-C)
+        posicao_mm += sinal * feitos / micropassos_mm
 
-    # Atualiza a posicao usando o deslocamento real executado
-    posicao_mm += sinal * distancia_comandada
-    print("Movimento concluido | Posicao atual: %.4f mm" % posicao_mm)
+    if _descartados:
+        print("AVISO: %d caractere(s) recebidos durante o movimento foram ignorados." % _descartados)
+    if feitos < passos:
+        interrompido = True
+        print("Movimento interrompido apos %d de %d micropassos | Posicao atual: %.4f mm"
+              % (feitos, passos, posicao_mm))
+    else:
+        print("Movimento concluido | Posicao atual: %.4f mm" % posicao_mm)
 
 
 def mover_para(alvo_mm):
@@ -233,6 +280,12 @@ def mostrar_status():
     print("Intervalo entre pulsos: %d us" % intervalo_step_us)
 
 
+def status_maquina():
+    """Linha para a interface do PC (nao precisa ser lida por pessoas):
+    @ST,<habilitado 0/1>,<posicao mm>,<micropasso>,<velocidade mm/s>"""
+    print("@ST,%d,%.4f,%d,%.3f" % (1 if habilitado else 0, posicao_mm, MICROPASSO, VELOCIDADE))
+
+
 def mostrar_ajuda():
     print("--- COMANDOS ---")
     print("EN                    habilita o driver")
@@ -246,11 +299,16 @@ def mostrar_ajuda():
     print("STATUS                mostra configuracao e posicao")
     print("HELP                  mostra esta ajuda")
     print("Use ';' para encadear: ZERO;DIST,15;POS,0")
+    print("%s (sozinho, sem Enter) para o movimento em andamento e cancela o resto" % CARACTERE_PARADA)
+    print("                      da sequencia; a posicao fica onde o motor parou")
 
 
 def executar(comando):
     global VELOCIDADE
 
+    # Um CARACTERE_PARADA que chegou depois do fim do movimento fica no
+    # comeco da proxima linha: e ignorado.
+    comando = comando.strip().lstrip(CARACTERE_PARADA)
     partes = [p.strip() for p in comando.upper().split(",")]
     nome = partes[0]
     args = partes[1:]
@@ -341,16 +399,22 @@ habilitar(HABILITADO_INICIAL)
 print("\n=== CONTROLE LINEAR NEMA17 ===")
 mostrar_status()
 print("Digite HELP para ver os comandos.\n")
+status_maquina()
 
 while True:
     try:
         linha = input("> ")
 
+        interrompido = False
         for cmd in linha.split(";"):
             try:
                 executar(cmd)
             except ValueError:
                 print("ERRO: valor numerico invalido em '%s'." % cmd.strip())
+            if interrompido:
+                print("Sequencia cancelada.")
+                break
+        status_maquina()
 
     except KeyboardInterrupt:
         habilitar(False)

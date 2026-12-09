@@ -229,6 +229,7 @@ class StreamReader(threading.Thread):
         self.parser = FrameParser()
         self.lock = threading.Lock()
         self.latest = None
+        self.latest_t = 0.0           # perf_counter() de quando `latest` chegou
         self.bytes = self.frames = self.skipped = 0
         self.last_seq = None
         self.error = None
@@ -255,6 +256,7 @@ class StreamReader(threading.Thread):
                     self.frames += 1
                     with self.lock:
                         self.latest = fr
+                        self.latest_t = time.perf_counter()
                     if self.on_frame:
                         self.on_frame(fr)
         except Exception as e:                # porta desconectada etc.

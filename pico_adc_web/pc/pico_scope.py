@@ -11,6 +11,11 @@ Captura por sessão:
 - Abrir captura…: carrega um .padc anterior na linha do tempo.
 - Exportar CSV…: converte a captura aberta em CSV.
 
+Aba Motor (ESP32): controla o motor de passo do eletrodo (main.py em
+MicroPython no ESP32-C3) pela serial. Os comandos mandados durante uma captura
+são gravados ao lado do .padc (captura_….eventos.csv) e aparecem na linha do
+tempo.
+
 Exibição: tensão com DC, tensão sem a média do quadro ou corrente equivalente
 (offset fixo, padrão 1,65 V, e 0,259 V/A); espectro de amplitude com janela
 de Hann e FFT de 4096 pontos, até 90 kHz.
@@ -30,12 +35,14 @@ from PySide6.QtCore import QSettings, QSize, Qt, QTimer
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QComboBox, QDoubleSpinBox, QFileDialog,
                                QFormLayout, QFrame, QGridLayout, QHBoxLayout, QLabel, QMainWindow,
                                QMessageBox, QPushButton, QRadioButton, QScrollArea, QSlider, QSpinBox,
-                               QVBoxLayout, QWidget)
+                               QTabWidget, QVBoxLayout, QWidget)
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg, NavigationToolbar2QT
 from matplotlib.figure import Figure
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import esp_motor as em  # noqa: E402
 import pico_stream as ps  # noqa: E402
+from motor_tab import MotorTab  # noqa: E402
 
 MODES = ["Tensão (com DC)", "Tensão sem a média", "Corrente"]
 UNITS = ["V", "V", "A"]
@@ -147,7 +154,7 @@ class Timeline:
         self.cursor = None
         self.canvas.draw_idle()
 
-    def show(self, t, y, pauses, duration, ylabel, cursor_t=None):
+    def show(self, t, y, pauses, duration, ylabel, cursor_t=None, events=()):
         ax = self.ax
         ax.cla()
         ax.grid(True, alpha=0.3)
@@ -166,11 +173,28 @@ class Timeline:
         ax.plot(t, y, lw=0.8, color="#1f6fb2")
         for a, b in pauses:
             ax.axvspan(a, b, color="0.6", alpha=0.35, lw=0)
+        self.draw_events(events)
         ax.set_xlim(0, max(duration, 1e-3))
         ax.set_ylim(0, max(float(np.nanmax(y)) * 1.15, 1e-6) if len(y) else 1)
         self.cursor = ax.axvline(cursor_t if cursor_t is not None else 0, color="#e8251a", lw=1.2)
         self.cursor.set_visible(cursor_t is not None)
         self.canvas.draw_idle()
+
+    def draw_events(self, events):
+        """Comandos do motor: linha tracejada no início e faixa até o fim."""
+        ax = self.ax
+        named = len(events) <= 40                    # com muitos, só as linhas
+        for a, b, cmd, _pos, res in events:
+            x = a if a is not None else b
+            if x is None:
+                continue
+            color = "#c0392b" if res in ("erro", "interrompido") else "#2a9d4b"
+            if a is not None and b is not None and b - a > 0.02:
+                ax.axvspan(a, b, color=color, alpha=0.15, lw=0)
+            ax.axvline(x, color=color, lw=0.9, ls="--")
+            if named:
+                ax.text(x, 0.97, " " + cmd, transform=ax.get_xaxis_transform(), rotation=90,
+                        va="top", ha="left", fontsize=7, color=color, clip_on=True)
 
     def set_cursor(self, t):
         if self.cursor is not None:
@@ -182,7 +206,7 @@ class Timeline:
 class Scope(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Pico ADC — osciloscópio, espectro e capturas (USB)")
+        self.setWindowTitle("Bancada de arco — aquisição (Pico) e motor do eletrodo (ESP32)")
         self.setStyleSheet(CSS)
         self.settings = QSettings("pico_adc", "pico_scope")
         self.folder = self.settings.value("pasta", "", type=str)
@@ -195,6 +219,9 @@ class Scope(QMainWindow):
         self.view = "live"              # live | review
         self.ses = None                 # SessionFile aberta na linha do tempo
         self.exporter = None
+        self.evlog = None               # comandos do motor da captura em andamento
+        self.motor_cmd = None           # (comando, t na captura em que foi mandado)
+        self.events = []                # comandos do motor da captura aberta
         self.screen_paused = False
         self.shown_seq = None
         self.shown_frame = None
@@ -329,7 +356,7 @@ class Scope(QMainWindow):
             b.setFixedWidth(36)
             b.setAutoRepeat(True)
         self.pos_lbl = QLabel("")
-        self.pos_lbl.setMinimumWidth(300)
+        self.pos_lbl.setMinimumWidth(420)
         nav = QHBoxLayout()
         nav.addWidget(self.b_prev)
         nav.addWidget(self.slider, 1)
@@ -357,11 +384,20 @@ class Scope(QMainWindow):
         root.addLayout(tl)
         w = QWidget()
         w.setLayout(root)
-        self.setCentralWidget(w)
+        self.motor = MotorTab()
+        self.motor.state_changed.connect(self.on_motor_state)
+        self.motor.command_started.connect(self.on_motor_started)
+        self.motor.command_finished.connect(self.on_motor_finished)
+        self.tabs = QTabWidget()
+        self.tabs.addTab(w, "Aquisição (Pico)")
+        self.tabs.addTab(self.motor, "Motor (ESP32)")
+        self.setCentralWidget(self.tabs)
         self.status = QLabel("Desconectado.")
         self.side_status = QLabel("")
+        self.motor_lbl = QLabel("Motor: desconectado")
         self.statusBar().addWidget(self.status, 1)
         self.statusBar().addPermanentWidget(self.side_status)
+        self.statusBar().addPermanentWidget(self.motor_lbl)
         self.resize(1300, 980)
 
         self.set_folder_label()
@@ -486,6 +522,7 @@ class Scope(QMainWindow):
         if os.path.exists(path):                 # duas capturas no mesmo segundo
             path = path[:-len(ps.SES_EXT)] + time.strftime("_%f") + ps.SES_EXT
         self.s0 = None
+        self.evlog = em.EventLog(path)
         self.writer = ps.SessionWriter(path, {"origem": self.port.currentText()})
         self.writer.start()
         self.cap_state = "rec"
@@ -513,6 +550,10 @@ class Scope(QMainWindow):
         if self.reader:
             self.reader.send(ps.CMD_STOP)
         wr, self.writer = self.writer, None
+        if self.motor_cmd is not None and self.motor_cmd[1] is not None:
+            # comando do motor ainda em execução: fica registrado sem o fim
+            self.evlog.add(self.motor_cmd[1], None, self.motor_cmd[0], None, "em andamento")
+        self.evlog.close()
         self.cap_state = "idle"
         self.set_cap_label("Finalizando o arquivo…")
         QApplication.processEvents()
@@ -520,10 +561,11 @@ class Scope(QMainWindow):
         if wr.error:
             QMessageBox.warning(self, "Erro ao gravar", wr.error)
         if wr.frames == 0:
-            try:
-                os.remove(wr.path)
-            except OSError:
-                pass
+            for p in (wr.path, em.events_path(wr.path)):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
             self.set_cap_label("Captura finalizada sem nenhum quadro recebido (arquivo descartado).")
             self.timeline.clear()
             self.update_buttons()
@@ -558,6 +600,7 @@ class Scope(QMainWindow):
             self.side_status.setText("")
             return
         self.ses = ses
+        self.events = em.read_events(path)
         self.view = "review"
         self.screen_paused = False
         self.b_screen.setChecked(False)
@@ -566,7 +609,8 @@ class Scope(QMainWindow):
         self.slider.setValue(0)
         self.slider.blockSignals(False)
         self.tl_title.setText(f"Linha do tempo — {os.path.basename(path)} · {fmt_dur(ses.duration)} · "
-                              f"{len(ses)} quadros · {len(ses.pauses())} pausa(s)")
+                              f"{len(ses)} quadros · {len(ses.pauses())} pausa(s) · "
+                              f"{len(self.events)} comando(s) do motor")
         self.side_status.setText("")
         self.draw_session_timeline()
         self.update_buttons()
@@ -581,7 +625,7 @@ class Scope(QMainWindow):
     def draw_session_timeline(self):
         s = self.ses
         y, ylab = self.timeline_values(s.rms())
-        self.timeline.show(s.t, y, s.pauses(), s.duration, ylab, s.t[self.slider.value()])
+        self.timeline.show(s.t, y, s.pauses(), s.duration, ylab, s.t[self.slider.value()], self.events)
 
     def seek_time(self, t):
         if self.view == "review" and self.ses is not None:
@@ -594,7 +638,24 @@ class Scope(QMainWindow):
         i = max(0, min(i, len(s) - 1))
         self.show_frame(s.frame(i), t_cap=float(s.t[i]))
         self.timeline.set_cursor(float(s.t[i]))
-        self.pos_lbl.setText(f"t = {s.t[i]:.4f} s de {s.duration:.2f} s · quadro {i + 1} de {len(s)}")
+        txt = f"t = {s.t[i]:.4f} s de {s.duration:.2f} s · quadro {i + 1} de {len(s)}"
+        ev = self.last_event_before(float(s.t[i]) + s.frame_s)
+        if ev is not None:
+            a, b, cmd, pos, res = ev
+            txt += f" · motor: {cmd}"
+            if b is None or b > s.t[i] + s.frame_s:
+                txt += " (em execução)"
+            elif pos is not None:
+                txt += f" → {pos:.3f} mm" + ("" if res == "ok" else f" ({res})")
+        self.pos_lbl.setText(txt)
+
+    def last_event_before(self, t):
+        best = None
+        for ev in self.events:
+            x = ev[0] if ev[0] is not None else ev[1]
+            if x is not None and x <= t:
+                best = ev
+        return best
 
     # ------------------------------------------------------------------ exportação
     def toggle_export(self):
@@ -724,7 +785,10 @@ class Scope(QMainWindow):
                     pauses.append((float(t[i - 1] + fsec), float(t[i])))
             y, ylab = self.timeline_values(wr.rms[:n])
             dur = max(float(t[-1] + fsec), el if self.cap_state == "pause" else 0.0)
-            self.timeline.show(t, y, pauses, dur, ylab, float(t[-1]))
+            evs = list(self.evlog.items) if self.evlog else []
+            if self.motor_cmd is not None and self.motor_cmd[1] is not None:
+                evs.append((self.motor_cmd[1], self.cap_time(), self.motor_cmd[0], None, "ok"))
+            self.timeline.show(t, y, pauses, dur, ylab, float(t[-1]), evs)
             self.tl_title.setText(f"Linha do tempo — captura em andamento ({fmt_dur(dur)})")
 
     def show_frame(self, fr, t_cap=None):
@@ -789,8 +853,42 @@ class Scope(QMainWindow):
         if self.view == "live" and self.reader is not None:
             self.status.setText(f"Conectado · último quadro {fr.seq} · fs = {fr.fs / 1000:g} kS/s")
 
+    # ------------------------------------------------------------------ motor
+    def cap_time(self, t_perf=None):
+        """Instante (s) na captura em andamento correspondente a perf_counter()
+        = t_perf, ou None sem captura. Usa o último quadro recebido e o relógio
+        do PC desde que ele chegou (vale também durante uma pausa, já que o ADC
+        do Pico não para). Precisão: dezenas de ms (latência da USB)."""
+        if self.cap_state == "idle" or self.reader is None:
+            return None
+        t_perf = time.perf_counter() if t_perf is None else t_perf
+        with self.reader.lock:
+            fr, ta = self.reader.latest, self.reader.latest_t
+        if self.s0 is None or fr is None or fr.seq < self.s0:
+            return max(t_perf - self.cap_t0, 0.0)
+        return (fr.seq - self.s0 + 1) * ps.N / fr.fs + (t_perf - ta)
+
+    def on_motor_started(self, cmd, t_perf):
+        self.motor_cmd = (cmd, self.cap_time(t_perf))
+
+    def on_motor_finished(self, cmd, pos, result):
+        started = self.motor_cmd
+        self.motor_cmd = None
+        if self.cap_state == "idle" or self.evlog is None:
+            return
+        t_ini = started[1] if started and started[0] == cmd else None
+        try:
+            self.evlog.add(t_ini, self.cap_time(), cmd, pos, result)
+        except OSError as e:
+            self.side_status.setText(f"Erro ao gravar os eventos do motor: {e}")
+
+    def on_motor_state(self):
+        m = self.motor
+        self.motor_lbl.setText(f"Motor: {m.position_text()}" if m.link else "Motor: desconectado")
+
     def closeEvent(self, ev):
         self.disconnect()
+        self.motor.shutdown()
         if self.exporter:
             self.exporter.cancel()
         self.close_session()

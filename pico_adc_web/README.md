@@ -193,6 +193,66 @@ todos = ses.data["codes"]              # memmap (quadros x 4096), sem carregar t
 O CSV é ~16 vezes maior que o `.padc` (~134 KB por quadro). Para ler em
 Python: `pico_stream.read_csv(caminho)`.
 
+## Motor do eletrodo (aba Motor)
+
+A mesma janela tem uma segunda aba, **Motor (ESP32)**, que controla o motor de
+passo do eletrodo pelo ESP32-C3 (`../main.py`, MicroPython). A interface faz o
+mesmo que o mpremote: abre a porta serial do ESP, manda os comandos do
+`main.py` (`EN`, `DIS`, `ZERO`, `DIST,<mm>`, `POS,<mm>`, `VEL,<mm/s>`,
+`MP,<divisor>`, `STATUS`) e mostra as respostas. Pico e ESP ficam conectados
+ao mesmo tempo, cada um na sua porta.
+
+- **Porta do ESP32** e **Conectar**. Feche antes o mpremote: só um programa
+  pode usar a porta. Sem placa, use **Simulador (sem ESP)**.
+- **Driver**: habilitar, desabilitar, zerar a posição, ler o estado.
+- **Movimento**: distância relativa, posição absoluta, botões de passo rápido
+  (±0,1, ±1 e ±5 mm) e **PARAR**.
+- **Configuração**: velocidade e micropasso.
+- **Estado do motor**: posição (estimada enquanto se move), driver,
+  micropasso, velocidade. A posição também aparece na barra de status, nas
+  duas abas.
+- **Console**: tudo o que o ESP responde e um campo para comandos livres,
+  inclusive encadeados com `;`.
+- **Reiniciar programa**: Ctrl-C e Ctrl-D (soft reset do MicroPython, que roda
+  o `main.py` de novo). Use se o ESP estiver no REPL (`>>>`). O driver volta
+  desabilitado e a posição volta a 0. Se o `main.py` não estiver gravado no
+  ESP: `mpremote cp main.py :main.py`.
+
+Os botões só ficam ativos quando o programa está pronto: um comando por vez.
+
+**Mudanças no `main.py`** (o resto continua igual, inclusive pelo mpremote):
+
+- `!` enviado sozinho, sem Enter, **para o movimento** em andamento. A posição
+  fica onde o motor parou e o resto de uma sequência com `;` é cancelado. A
+  serial é verificada a cada ~20 ms de movimento; outros caracteres recebidos
+  durante o movimento são ignorados (com aviso).
+- Ctrl-C durante um movimento agora também atualiza a posição antes de
+  encerrar o programa.
+- Depois de cada linha de comando sai uma linha para a interface:
+  `@ST,<habilitado 0/1>,<posição mm>,<micropasso>,<velocidade mm/s>`.
+
+Com o `main.py` antigo a aba também funciona: o estado é lido das mensagens de
+texto, e o PARAR manda Ctrl-C (o driver é desabilitado e o programa termina;
+depois use Reiniciar programa).
+
+**Comandos do motor na captura.** Os comandos mandados durante uma captura
+são gravados em `captura_AAAAMMDD_HHMMSS.eventos.csv`, ao lado do `.padc`:
+
+| Coluna | Conteúdo |
+|---|---|
+| `t_inicio_s` | instante, na captura, em que o comando foi mandado |
+| `t_fim_s` | instante em que o ESP terminou (vazio se a captura acabou antes) |
+| `comando` | a linha mandada |
+| `posicao_mm` | posição no fim |
+| `resultado` | `ok`, `erro`, `interrompido` ou `em andamento` |
+
+Na linha do tempo, cada comando aparece como uma linha tracejada com o nome e
+uma faixa até o fim da execução (vermelha se deu erro ou foi interrompido). Ao
+navegar, a barra abaixo mostra o último comando antes do cursor. O instante
+vem do relógio do PC alinhado ao último quadro recebido do Pico: a precisão é
+de dezenas de ms (latência da USB e do Windows), boa para saber quando o
+eletrodo se moveu, não para medir atrasos finos.
+
 ## Ajustes
 
 Em `src/acq.h`: `ACQ_N` (amostras por quadro), `ADC_GPIO`/`ADC_INPUT`.
