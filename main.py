@@ -1,6 +1,8 @@
 from machine import Pin
-from time import sleep_us, sleep_ms
+from time import sleep_us, sleep_ms, ticks_us, ticks_add, ticks_diff
+import gc
 import json
+import math
 import select
 import sys
 
@@ -35,6 +37,12 @@ AVANCO_FUSO = 2.0      # mm por revolucao
 VELOCIDADE = 2.0       # mm/s
 VELOCIDADE_MAX = 50.0  # limite de seguranca (mm/s)
 
+# Rampa de aceleracao/desaceleracao (perfil trapezoidal)
+ACELERACAO = 20.0      # mm/s2 (0 = sem rampa: parte e para na velocidade cheia)
+ACELERACAO_MIN = 0.5   # mm/s2 (abaixo disso a rampa fica longa demais)
+ACELERACAO_MAX = 5000.0
+SEGMENTOS_RAMPA = 200  # a rampa e dividida em ate tantos degraus de velocidade
+
 # Sentido de movimento
 SENTIDO_PADRAO = 1     # 1 ou 0
 
@@ -64,6 +72,7 @@ def salvar_config():
     cfg = {
         "micropasso": MICROPASSO,
         "velocidade": VELOCIDADE,
+        "aceleracao": ACELERACAO,
         "sentido": SENTIDO_PADRAO,
         "habilitado": habilitado,
     }
@@ -71,12 +80,12 @@ def salvar_config():
         with open(ARQUIVO_CONFIG, "w") as f:
             json.dump(cfg, f)
     except Exception as e:
-        print(f"Erro ao salvar configuração: {e}")
+        print("AVISO: erro ao salvar a configuracao: %s" % e)
 
 
 def carregar_config():
     """Carrega configuracoes de arquivo JSON."""
-    global MICROPASSO, VELOCIDADE, SENTIDO_PADRAO, HABILITADO_INICIAL
+    global MICROPASSO, VELOCIDADE, ACELERACAO, SENTIDO_PADRAO, HABILITADO_INICIAL
     try:
         with open(ARQUIVO_CONFIG, "r") as f:
             cfg = json.load(f)
@@ -88,6 +97,10 @@ def carregar_config():
         v = cfg.get("velocidade", VELOCIDADE)
         if isinstance(v, (int, float)) and 0 < v <= VELOCIDADE_MAX:
             VELOCIDADE = float(v)
+
+        a = cfg.get("aceleracao", ACELERACAO)
+        if isinstance(a, (int, float)) and (a == 0 or ACELERACAO_MIN <= a <= ACELERACAO_MAX):
+            ACELERACAO = float(a)
 
         s = cfg.get("sentido", SENTIDO_PADRAO)
         if s in (0, 1):
@@ -200,6 +213,37 @@ def parada_pedida():
 _descartados = 0
 
 
+def preparar_rampa(passos):
+    """Calcula a rampa antes do movimento (no laco de passos nao se faz conta
+    com float, que no MicroPython cria objetos e pode disparar o coletor de
+    lixo no meio do movimento).
+
+    Devolve (n, k, tabela): n = micropassos da rampa (acelera nos n primeiros
+    e desacelera nos n ultimos); tabela[j] = intervalo em ns usado nos
+    micropassos j*k ... j*k+k-1 da rampa."""
+    if ACELERACAO <= 0:
+        return 0, 1, []
+    f_max = VELOCIDADE * micropassos_mm          # micropassos/s
+    a = ACELERACAO * micropassos_mm              # micropassos/s2
+    n = min(int(f_max * f_max / (2 * a)), passos // 2)
+    if n <= 0:
+        return 0, 1, []
+    k = (n + SEGMENTOS_RAMPA - 1) // SEGMENTOS_RAMPA
+    tabela = []
+    for j in range((n + k - 1) // k):
+        meio = j * k + k / 2                     # micropasso no meio do degrau
+        f = min(math.sqrt(2 * a * meio), f_max)  # v^2 = 2 a s
+        tabela.append(int(1e9 / f))
+    return n, k, tabela
+
+
+def duracao_prevista_s(passos, n, k, tabela, cruzeiro_ns):
+    soma = 0
+    for j, ns in enumerate(tabela):
+        soma += ns * min(k, n - j * k)
+    return (2 * soma + (passos - 2 * n) * cruzeiro_ns) / 1e9
+
+
 def mover(distancia_mm):
     global posicao_mm, interrompido, _descartados
 
@@ -225,32 +269,80 @@ def mover(distancia_mm):
     print("Distancia solicitada: %.6f mm" % distancia_mm)
     print("Micropassos: %d" % passos)
     print("Distancia quantizada: %.6f mm" % (sinal * distancia_comandada))
+    if passos == 0:
+        print("Movimento concluido | Posicao atual: %.4f mm" % posicao_mm)
+        return
 
-    sleep_us(10)  # estabilizacao do DIR
-
-    restante = intervalo_step_us - PULSO_STEP_US
+    # ---- tudo o que usa float e calculado aqui, antes de mover ----
+    n_rampa, k_rampa, rampa = preparar_rampa(passos)
+    cruzeiro_ns = int(1e9 / (VELOCIDADE * micropassos_mm))
+    prevista = duracao_prevista_s(passos, n_rampa, k_rampa, rampa, cruzeiro_ns)
     # verifica a serial a cada 'bloco' passos (~INTERVALO_VERIFICACAO_MS)
     bloco = max(1, (INTERVALO_VERIFICACAO_MS * 1000) // max(intervalo_step_us, 1))
     _descartados = 0
     feitos = 0
+    fim = passos           # diminui se a parada for pedida (desacelera ate parar)
+    parando = False
+    atrasos = 0
+    frac = 0               # resto em ns que ainda nao virou us
+    intervalo_us = cruzeiro_ns // 1000
+    gc.collect()           # coleta agora, nao no meio do movimento
 
+    sleep_us(10)  # estabilizacao do DIR
+
+    # Cada micropasso tem um horario marcado (t), contado desde o inicio. Se
+    # uma volta do laco demora mais, a espera seguinte fica menor e a
+    # velocidade media continua a configurada.
+    t0 = ticks_us()
+    t = t0
     try:
-        for i in range(passos):
-            if i % bloco == 0 and i and parada_pedida():
-                break
+        while feitos < fim:
+            i = feitos
+            if i and not parando and i % bloco == 0 and parada_pedida():
+                parando = True
+                # desacelera a partir da velocidade atual (sem rampa: para ja)
+                fim = i + min(i, n_rampa, fim - i)
+                if feitos >= fim:
+                    break
+            espera = ticks_diff(t, ticks_us())
+            if espera > 0:
+                sleep_us(espera)
+            elif espera < -intervalo_us:
+                # atrasou mais de um intervalo (o ESP nao acompanhou): nao
+                # tenta recuperar com passos colados, o que perderia passos
+                atrasos += 1
+                t = ticks_us()
             step.value(1)
             sleep_us(PULSO_STEP_US)
             step.value(0)
             feitos += 1
-            if restante > 0:
-                sleep_us(restante)
+            # intervalo ate o proximo micropasso (so inteiros daqui em diante)
+            if i < n_rampa:
+                ns = rampa[i // k_rampa]
+            elif fim - 1 - i < n_rampa:
+                ns = rampa[(fim - 1 - i) // k_rampa]
+            else:
+                ns = cruzeiro_ns
+            intervalo_us = ns // 1000
+            frac += ns % 1000
+            if frac >= 1000:
+                frac -= 1000
+                intervalo_us += 1
+            t = ticks_add(t, intervalo_us)
     finally:
         # Atualiza a posicao usando o deslocamento real executado (tambem se
         # o movimento for parado, inclusive por Ctrl-C)
         posicao_mm += sinal * feitos / micropassos_mm
 
+    duracao = ticks_diff(ticks_us(), t0) / 1e6
     if _descartados:
         print("AVISO: %d caractere(s) recebidos durante o movimento foram ignorados." % _descartados)
+    if atrasos:
+        print("AVISO: %d micropasso(s) atrasaram mais de um intervalo: o ESP nao acompanhou "
+              "esta velocidade." % atrasos)
+    if duracao > 0:
+        print("Duracao: %.3f s (prevista %.3f s) | velocidade media %.3f mm/s"
+              % (duracao, prevista, feitos / micropassos_mm / duracao))
     if feitos < passos:
         interrompido = True
         print("Movimento interrompido apos %d de %d micropassos | Posicao atual: %.4f mm"
@@ -277,13 +369,19 @@ def mostrar_status():
     print("Micropasso: 1/%d (MS1=%d MS2=%d MS3=%d)" % (MICROPASSO, p[0], p[1], p[2]))
     print("Resolucao: %.2f micropassos/mm" % micropassos_mm)
     print("Velocidade: %.3f mm/s" % VELOCIDADE)
+    if ACELERACAO > 0:
+        print("Aceleracao: %.1f mm/s2 (rampa de %.3f mm)"
+              % (ACELERACAO, VELOCIDADE * VELOCIDADE / (2 * ACELERACAO)))
+    else:
+        print("Aceleracao: sem rampa")
     print("Intervalo entre pulsos: %d us" % intervalo_step_us)
 
 
 def status_maquina():
     """Linha para a interface do PC (nao precisa ser lida por pessoas):
-    @ST,<habilitado 0/1>,<posicao mm>,<micropasso>,<velocidade mm/s>"""
-    print("@ST,%d,%.4f,%d,%.3f" % (1 if habilitado else 0, posicao_mm, MICROPASSO, VELOCIDADE))
+    @ST,<habilitado 0/1>,<posicao mm>,<micropasso>,<velocidade mm/s>,<aceleracao mm/s2>"""
+    print("@ST,%d,%.4f,%d,%.3f,%.1f"
+          % (1 if habilitado else 0, posicao_mm, MICROPASSO, VELOCIDADE, ACELERACAO))
 
 
 def mostrar_ajuda():
@@ -296,15 +394,17 @@ def mostrar_ajuda():
     print("MP,<divisor>          micropasso: 1, 2, 4, 8, 16")
     print("MP,<ms1>,<ms2>,<ms3>  micropasso pelos pinos MS (ex: MP,1,0,0)")
     print("VEL,<mm/s>            define a velocidade")
+    print("ACC,<mm/s2>           define a aceleracao da rampa (0 = sem rampa)")
     print("STATUS                mostra configuracao e posicao")
     print("HELP                  mostra esta ajuda")
     print("Use ';' para encadear: ZERO;DIST,15;POS,0")
-    print("%s (sozinho, sem Enter) para o movimento em andamento e cancela o resto" % CARACTERE_PARADA)
-    print("                      da sequencia; a posicao fica onde o motor parou")
+    print("%s (sozinho, sem Enter) para o movimento em andamento (desacelerando pela" % CARACTERE_PARADA)
+    print("                      rampa) e cancela o resto da sequencia; a posicao fica")
+    print("                      onde o motor parou")
 
 
 def executar(comando):
-    global VELOCIDADE
+    global VELOCIDADE, ACELERACAO
 
     # Um CARACTERE_PARADA que chegou depois do fim do movimento fica no
     # comeco da proxima linha: e ignorado.
@@ -376,6 +476,22 @@ def executar(comando):
         salvar_config()
         print("OK: velocidade %.3f mm/s" % VELOCIDADE)
 
+    elif nome == "ACC":
+        if len(args) != 1:
+            print("ERRO: uso -> ACC,<mm/s2> (0 = sem rampa)")
+            return
+        a = float(args[0])
+        if a != 0 and not ACELERACAO_MIN <= a <= ACELERACAO_MAX:
+            print("ERRO: aceleracao fora do limite (0 ou de %.1f a %.0f mm/s2)."
+                  % (ACELERACAO_MIN, ACELERACAO_MAX))
+            return
+        ACELERACAO = a
+        salvar_config()
+        if a > 0:
+            print("OK: aceleracao %.1f mm/s2" % a)
+        else:
+            print("OK: aceleracao 0 (sem rampa)")
+
     elif nome == "STATUS":
         mostrar_status()
 
@@ -411,6 +527,12 @@ while True:
                 executar(cmd)
             except ValueError:
                 print("ERRO: valor numerico invalido em '%s'." % cmd.strip())
+            except Exception as e:
+                # Qualquer outro erro: avisa, cancela o resto da sequencia e
+                # continua rodando (nao cai no REPL com o driver no ar).
+                print("ERRO: falha inesperada em '%s': %s: %s"
+                      % (cmd.strip(), type(e).__name__, e))
+                interrompido = True
             if interrompido:
                 print("Sequencia cancelada.")
                 break
@@ -421,3 +543,6 @@ while True:
         salvar_config()
         print("\nDriver desabilitado.")
         break
+    except Exception as e:
+        # erro fora de um comando (ex.: na leitura da serial): segue rodando
+        print("ERRO: falha inesperada: %s: %s" % (type(e).__name__, e))

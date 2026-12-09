@@ -15,6 +15,7 @@ linhas terminadas em "\\r" e lê as respostas. Detalhes:
   firmware antigo, Ctrl-C (para, desabilita o driver e encerra o programa).
 - Só um programa pode usar a porta: feche o mpremote antes de conectar.
 """
+import math
 import queue
 import re
 import threading
@@ -42,7 +43,39 @@ _RX = [
     (re.compile(r"Velocidade: ([\d.]+) mm/s"), "vel", float),
     (re.compile(r"OK: velocidade ([\d.]+)"), "vel", float),
     (re.compile(r"Resolucao: ([\d.]+) micropassos/mm"), "res", float),
+    (re.compile(r"Aceleracao: ([\d.]+) mm/s2"), "acc", float),
+    (re.compile(r"OK: aceleracao ([\d.]+)"), "acc", float),
 ]
+
+
+def profile(d, v, a):
+    """Perfil do firmware para andar d mm (d >= 0) a v mm/s com aceleração a
+    mm/s² (0 = sem rampa). Devolve (duração, x(t), v(t))."""
+    if d <= 0 or v <= 0:
+        return 0.0, (lambda t: 0.0), (lambda t: 0.0)
+    if not a or a <= 0:
+        T = d / v
+        return T, (lambda t: min(max(t, 0.0), T) * v), (lambda t: v if 0 <= t < T else 0.0)
+    da = v * v / (2 * a)
+    if 2 * da > d:                      # não chega à velocidade cheia: triângulo
+        v = math.sqrt(a * d)
+        da = d / 2
+    ta = v / a
+    T = 2 * ta + (d - 2 * da) / v
+
+    def x(t):
+        t = min(max(t, 0.0), T)
+        if t < ta:
+            return a * t * t / 2
+        if t < T - ta:
+            return da + v * (t - ta)
+        return d - a * (T - t) ** 2 / 2
+
+    def vel(t):
+        if t < 0 or t >= T:
+            return 0.0
+        return min(a * t, v, a * (T - t))
+    return T, x, vel
 
 
 class MotorState:
@@ -52,20 +85,26 @@ class MotorState:
         self.mp = None
         self.vel = None
         self.res = None
+        self.acc = None              # None = firmware sem rampa
         self.new_fw = False          # já chegou alguma linha @ST
 
     def parse(self, line: str) -> bool:
         """Atualiza o estado com uma linha recebida; True se algo mudou."""
         if line.startswith("@ST,"):
             try:
-                h, p, m, v = line[4:].split(",")
+                f = line[4:].split(",")
+                h, p, m, v = f[:4]
                 self.enabled, self.pos, self.mp, self.vel = h == "1", float(p), int(m), float(v)
+                if len(f) > 4:
+                    self.acc = float(f[4])
                 self.new_fw = True
                 self.res = 360 / 1.8 * self.mp / 2.0     # mesmo cálculo do firmware
                 return True
             except ValueError:
                 return False
         changed = False
+        if "Aceleracao: sem rampa" in line or "OK: aceleracao 0 (sem rampa)" in line:
+            self.acc, changed = 0.0, True
         if "Driver: HABILITADO" in line or "OK: driver habilitado" in line:
             self.enabled, changed = True, True
         elif "Driver: DESABILITADO" in line or "OK: driver desabilitado" in line \
@@ -129,9 +168,9 @@ class EspSim:
         self.aborted = False
         self.out = bytearray()
         self.line = ""
-        self.enabled, self.pos, self.mp, self.vel = True, 0.0, 16, 2.0
+        self.enabled, self.pos, self.mp, self.vel, self.acc = True, 0.0, 16, 2.0, 20.0
         self.pending = []
-        self.move = None             # (t0, dur, pos0, dist)
+        self.move = None             # (t0, duração, pos0, sentido, x(t), v(t))
         self.repl = False
         self.lock = threading.Lock()
         self._boot()
@@ -158,7 +197,7 @@ class EspSim:
     def _st(self):
         if self.old:
             return
-        self._p("@ST,%d,%.4f,%d,%.3f" % (self.enabled, self.pos, self.mp, self.vel))
+        self._p("@ST,%d,%.4f,%d,%.3f,%.1f" % (self.enabled, self.pos, self.mp, self.vel, self.acc))
 
     def _status(self):
         self._p("--- STATUS ---")
@@ -167,6 +206,8 @@ class EspSim:
         self._p("Micropasso: 1/%d (MS1=1 MS2=1 MS3=1)" % self.mp)
         self._p("Resolucao: %.2f micropassos/mm" % self.res)
         self._p("Velocidade: %.3f mm/s" % self.vel)
+        if not self.old:
+            self._p("Aceleracao: %.1f mm/s2" % self.acc if self.acc else "Aceleracao: sem rampa")
         self._p("Intervalo entre pulsos: %d us" % int(1e6 / (self.vel * self.res)))
 
     def write(self, data: bytes):
@@ -175,7 +216,7 @@ class EspSim:
                 ch = chr(c)
                 if self.move:
                     if ch == "!" and not self.old:
-                        self._end_move(aborted=True)
+                        self._stop_move()
                     elif c == 3:
                         self._end_move(aborted=True, quiet=True)
                         self._ctrl_c()
@@ -248,7 +289,8 @@ class EspSim:
                     self._p("Distancia solicitada: %.6f mm" % d)
                     self._p("Micropassos: %d" % passos)
                     self._p("Distancia quantizada: %.6f mm" % d)
-                    self.move = (time.perf_counter(), abs(d) / self.vel, self.pos, d)
+                    T, x, v = profile(abs(d), self.vel, 0 if self.old else self.acc)
+                    self.move = (time.perf_counter(), T, self.pos, 1 if d > 0 else -1, x, v)
             elif name == "MP":
                 m = int(args[0])
                 if m not in MICROSTEPS:
@@ -263,6 +305,13 @@ class EspSim:
                     return
                 self.vel = v
                 self._p("OK: velocidade %.3f mm/s" % v)
+            elif name == "ACC" and not self.old:
+                a = float(args[0])
+                if a != 0 and not 0.5 <= a <= 5000:
+                    self._p("ERRO: aceleracao fora do limite (0 ou de 0.5 a 5000 mm/s2).")
+                    return
+                self.acc = a
+                self._p("OK: aceleracao %.1f mm/s2" % a if a else "OK: aceleracao 0 (sem rampa)")
             elif name == "STATUS":
                 self._status()
             elif name == "HELP":
@@ -272,14 +321,27 @@ class EspSim:
         except (ValueError, IndexError):
             self._p("ERRO: valor numerico invalido em '%s'." % cmd.strip())
 
+    def _stop_move(self):
+        """"!": desacelera a partir da velocidade atual (sem rampa: para já)."""
+        t0, T, p0, sg, x, v = self.move
+        t = time.perf_counter() - t0
+        p, vc = p0 + sg * x(t), v(t)
+        self.aborted = True
+        if not self.acc or vc <= 0:
+            self._end_move(aborted=True)
+            return
+        a = self.acc
+        self.move = (time.perf_counter(), vc / a, p, sg,
+                     lambda t: vc * min(t, vc / a) - a * min(t, vc / a) ** 2 / 2,
+                     lambda t: max(vc - a * t, 0.0))
+
     def _end_move(self, aborted, quiet=False):
-        t0, dur, p0, d = self.move
-        frac = min((time.perf_counter() - t0) / dur, 1.0) if aborted else 1.0
-        self.pos = p0 + d * frac
+        t0, T, p0, sg, x, _v = self.move
+        self.pos = p0 + sg * x(time.perf_counter() - t0 if aborted else T)
         self.move = None
         if quiet:
             return
-        if aborted:
+        if aborted or self.aborted:
             self.aborted = True
             self._p("Movimento interrompido | Posicao atual: %.4f mm" % self.pos)
         else:

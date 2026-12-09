@@ -32,6 +32,11 @@ def num(v: float) -> str:
     return s if s not in ("", "-0") else "0"
 
 
+def st_new(st):
+    """O firmware tem rampa (ACC)?"""
+    return st.acc is not None
+
+
 def _panel(title, layout):
     fr = QFrame(objectName="panel")
     v = QVBoxLayout(fr)
@@ -131,6 +136,13 @@ class MotorTab(QWidget):
         g_cfg.addWidget(QLabel("Micropasso"), 1, 0)
         g_cfg.addWidget(self.mp, 1, 1)
         g_cfg.addWidget(self.b_mp, 1, 2)
+        self.acc = QDoubleSpinBox(decimals=1, minimum=0, maximum=5000, singleStep=5,
+                                  value=20.0, suffix=" mm/s²", specialValueText="sem rampa")
+        self.acc.setToolTip("Rampa de aceleração e desaceleração (firmware novo). 0 = sem rampa.")
+        self.b_acc = QPushButton("Aplicar", clicked=lambda: self.send(f"ACC,{num(self.acc.value())}"))
+        g_cfg.addWidget(QLabel("Aceleração"), 2, 0)
+        g_cfg.addWidget(self.acc, 2, 1)
+        g_cfg.addWidget(self.b_acc, 2, 2)
 
         left = QVBoxLayout()
         left.addWidget(_panel("Driver", g_drv))
@@ -148,6 +160,7 @@ class MotorTab(QWidget):
         g_st.addWidget(self.pos_note, 1, 1)
         for k, (key, text) in enumerate([("drv", "Driver"), ("mp", "Micropasso"),
                                          ("res", "Resolução"), ("vel", "Velocidade"),
+                                         ("acc", "Aceleração"),
                                          ("fw", "Firmware"), ("last", "Último comando")], start=2):
             self.info[key] = QLabel("–")
             self.info[key].setProperty("class", "v")
@@ -294,8 +307,9 @@ class MotorTab(QWidget):
         if not m or st.pos is None or not st.vel or not st.enabled:
             return None
         v = float(m.group(2))
-        p1 = st.pos + v if m.group(1) == "DIST" else v
-        return (t0, abs(p1 - st.pos) / st.vel, st.pos, p1)
+        d = v if m.group(1) == "DIST" else v - st.pos
+        T, x, v = em.profile(abs(d), st.vel, st.acc or 0)
+        return (t0, T, st.pos, 1 if d >= 0 else -1, x, v)
 
     def send_typed(self):
         text = self.cmd.text().strip()
@@ -314,6 +328,17 @@ class MotorTab(QWidget):
         self.todo = [t for t in self.todo if t[1]]      # descarta comandos do usuário na fila
         if self.st.new_fw:
             self.link.send_raw(em.STOP_BYTE)
+            est, a = self.move_est, self.st.acc or 0
+            if est:                                  # a estimativa também desacelera
+                t0, _T, p0, sg, x, v = est
+                now = time.perf_counter()
+                p, vc = p0 + sg * x(now - t0), v(now - t0)
+                if a > 0 and vc > 0:
+                    T = vc / a
+                    self.move_est = (now, T, p, sg, lambda t: vc * min(max(t, 0), T) - a * min(max(t, 0), T) ** 2 / 2,
+                                     lambda t: max(vc - a * t, 0.0))
+                else:
+                    self.move_est = (now, 0.0, p, sg, lambda t: 0.0, lambda t: 0.0)
             self.log("PARAR (!)", "#d9302c")
         else:
             self.link.send_raw(em.CTRL_C)
@@ -409,9 +434,8 @@ class MotorTab(QWidget):
     def position_text(self):
         """Posição atual para outras partes da interface."""
         if self.move_est:
-            t0, dur, p0, p1 = self.move_est
-            k = min(max((time.perf_counter() - t0) / dur, 0.0), 1.0) if dur > 0 else 1.0
-            return f"≈ {p0 + (p1 - p0) * k:.3f} mm (movendo)"
+            t0, _T, p0, sg, x, _v = self.move_est
+            return f"≈ {p0 + sg * x(time.perf_counter() - t0):.3f} mm (movendo)"
         if self.st.pos is None:
             return "–"
         return f"{self.st.pos:.4f} mm"
@@ -427,6 +451,7 @@ class MotorTab(QWidget):
         for w in (self.b_en, self.b_dis, self.b_zero, self.b_status, self.b_dist, self.b_pos,
                   self.b_vel, self.b_mp, *self.b_jog):
             w.setEnabled(ready)
+        self.b_acc.setEnabled(ready and st_new(self.st))
         self.b_send.setEnabled(connected and c in ("ready", "mute"))
         self.cmd.setEnabled(connected)
         self.b_stop.setEnabled(c == "busy" and self.cur is not None and not self.cur[3])
@@ -444,6 +469,8 @@ class MotorTab(QWidget):
         self.info["mp"].setText("–" if st.mp is None else f"1/{st.mp}")
         self.info["res"].setText("–" if st.res is None else f"{st.res:.2f} micropassos/mm")
         self.info["vel"].setText("–" if st.vel is None else f"{st.vel:.3f} mm/s")
+        self.info["acc"].setText("–" if st.acc is None else
+                                 ("sem rampa" if st.acc == 0 else f"{st.acc:g} mm/s²"))
         self.info["fw"].setText("–" if not connected or st.mp is None else
                                 ("com parada (!)" if st.new_fw else "antigo (parada = Ctrl-C)"))
         self.state_changed.emit()

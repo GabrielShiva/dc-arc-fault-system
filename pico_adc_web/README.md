@@ -199,7 +199,7 @@ A mesma janela tem uma segunda aba, **Motor (ESP32)**, que controla o motor de
 passo do eletrodo pelo ESP32-C3 (`../main.py`, MicroPython). A interface faz o
 mesmo que o mpremote: abre a porta serial do ESP, manda os comandos do
 `main.py` (`EN`, `DIS`, `ZERO`, `DIST,<mm>`, `POS,<mm>`, `VEL,<mm/s>`,
-`MP,<divisor>`, `STATUS`) e mostra as respostas. Pico e ESP ficam conectados
+`MP,<divisor>`, `ACC,<mm/s²>`, `STATUS`) e mostra as respostas. Pico e ESP ficam conectados
 ao mesmo tempo, cada um na sua porta.
 
 - **Porta do ESP32** e **Conectar**. Feche antes o mpremote: só um programa
@@ -207,9 +207,9 @@ ao mesmo tempo, cada um na sua porta.
 - **Driver**: habilitar, desabilitar, zerar a posição, ler o estado.
 - **Movimento**: distância relativa, posição absoluta, botões de passo rápido
   (±0,1, ±1 e ±5 mm) e **PARAR**.
-- **Configuração**: velocidade e micropasso.
-- **Estado do motor**: posição (estimada enquanto se move), driver,
-  micropasso, velocidade. A posição também aparece na barra de status, nas
+- **Configuração**: velocidade, micropasso e aceleração da rampa.
+- **Estado do motor**: posição (estimada enquanto se move, seguindo a rampa),
+  driver, micropasso, velocidade, aceleração. A posição também aparece na barra de status, nas
   duas abas.
 - **Console**: tudo o que o ESP responde e um campo para comandos livres,
   inclusive encadeados com `;`.
@@ -222,14 +222,34 @@ Os botões só ficam ativos quando o programa está pronto: um comando por vez.
 
 **Mudanças no `main.py`** (o resto continua igual, inclusive pelo mpremote):
 
-- `!` enviado sozinho, sem Enter, **para o movimento** em andamento. A posição
-  fica onde o motor parou e o resto de uma sequência com `;` é cancelado. A
-  serial é verificada a cada ~20 ms de movimento; outros caracteres recebidos
-  durante o movimento são ignorados (com aviso).
+- **Velocidade exata.** Cada micropasso tem um horário marcado desde o início
+  do movimento (`ticks_us`): o tempo gasto pelo próprio MicroPython em cada
+  volta do laço é descontado da espera seguinte, e a velocidade média fica a
+  configurada (antes ficava abaixo, e mais abaixo quanto mais rápido). O laço
+  só faz contas com inteiros, para não acionar o coletor de lixo no meio do
+  movimento. Se um micropasso atrasar mais de um intervalo inteiro (o ESP não
+  acompanhou a velocidade), o firmware não tenta recuperar com passos colados
+  e avisa no fim. Depois de cada movimento sai a duração medida, a prevista e
+  a velocidade média: `Duracao: 0.590 s (prevista 0.595 s) | velocidade media 1.696 mm/s`.
+- **Rampa trapezoidal.** O motor acelera de zero até a velocidade configurada
+  e desacelera até parar, com aceleração constante (`ACC,<mm/s²>`, padrão 20;
+  `ACC,0` desliga a rampa). Em movimentos curtos o perfil vira um triângulo.
+  Isso evita perder passos na partida e na parada. A 2 mm/s e 20 mm/s² a
+  rampa ocupa 0,1 mm e 0,1 s em cada ponta. A aceleração é salva no
+  `config.json` e aparece no `STATUS`.
+- `!` enviado sozinho, sem Enter, **para o movimento** em andamento: o motor
+  desacelera pela rampa (sem rampa, para na hora), a posição fica onde ele
+  parou e o resto de uma sequência com `;` é cancelado. A serial é verificada
+  a cada ~20 ms de movimento; outros caracteres recebidos durante o movimento
+  são ignorados (com aviso).
+- **Erros não derrubam o programa.** Qualquer erro inesperado num comando
+  vira `ERRO: falha inesperada em '...'`, cancela o resto da sequência e o
+  programa continua rodando (antes, só valores inválidos eram tratados e
+  qualquer outro erro encerrava o `main.py`, caindo no REPL).
 - Ctrl-C durante um movimento agora também atualiza a posição antes de
   encerrar o programa.
 - Depois de cada linha de comando sai uma linha para a interface:
-  `@ST,<habilitado 0/1>,<posição mm>,<micropasso>,<velocidade mm/s>`.
+  `@ST,<habilitado 0/1>,<posição mm>,<micropasso>,<velocidade mm/s>,<aceleração mm/s²>`.
 
 Com o `main.py` antigo a aba também funciona: o estado é lido das mensagens de
 texto, e o PARAR manda Ctrl-C (o driver é desabilitado e o programa termina;
