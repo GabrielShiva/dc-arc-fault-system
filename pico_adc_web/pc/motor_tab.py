@@ -22,6 +22,9 @@ QLabel#mstate[state="ready"] { color: #1a8a3a; font-weight: 700; }
 QLabel#mstate[state="busy"] { color: #e69500; font-weight: 700; }
 QLabel#mstate[state="bad"] { color: #e8251a; font-weight: 700; }
 QPushButton#stop { background: #d9302c; color: white; font-weight: 700; padding: 8px 18px; }
+QFrame#pconf { background: #fff4d6; border: 1px solid #e69500; border-radius: 4px; }
+QFrame#pconf QLabel { color: #5a3d00; }
+QLabel#pnote[warn="true"] { color: #d9302c; font-weight: 700; }
 QPushButton#stop:disabled { background: palette(button); color: palette(mid); }
 """
 
@@ -117,7 +120,8 @@ class MotorTab(QWidget):
         self.b_conn = QPushButton("Conectar", clicked=self.toggle_connect)
         self.b_restart = QPushButton("Reiniciar programa", clicked=self.restart_program)
         self.b_restart.setToolTip("Ctrl-C e Ctrl-D: encerra o main.py e faz o soft reset do "
-                                  "MicroPython, que roda o main.py de novo.\nA posição volta a 0.")
+                                  "MicroPython, que roda o main.py de novo.\nA posição salva volta, mas fica "
+                                  "não confirmada (no firmware antigo volta a 0).")
         self.state_lbl = QLabel("Desconectado", objectName="mstate")
         row = QHBoxLayout()
         row.addWidget(QLabel("Porta do ESP32:"))
@@ -224,7 +228,7 @@ class MotorTab(QWidget):
 
         # ---------------- estado ----------------
         self.pos_lbl = QLabel("– mm", objectName="pos")
-        self.pos_note = QLabel("")
+        self.pos_note = QLabel("", objectName="pnote")
         self.info = {}
         g_st = QGridLayout()
         g_st.addWidget(QLabel("Posição"), 0, 0)
@@ -271,11 +275,28 @@ class MotorTab(QWidget):
         lscroll.setWidget(lw)
         lscroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         lscroll.setMinimumWidth(lw.sizeHint().width() + 20)
+        # ---------------- aviso: posição não confirmada ----------------
+        self.pconf_lbl = QLabel(wordWrap=True)
+        self.b_conf = QPushButton("Confirmar posição salva", clicked=self.confirm_position)
+        self.b_conf.setToolTip("CONF: aceita a posição carregada da flash (o eixo não foi mexido "
+                               "com o ESP desligado)")
+        self.b_zero_ref = QPushButton("Zerar aqui (ponto de referência)",
+                                      clicked=lambda: self.send("ZERO"))
+        self.b_zero_ref.setToolTip("ZERO: o eletrodo está no ponto de referência; os limites "
+                                   "passam a valer a partir daqui")
+        self.pconf_box = QFrame(objectName="pconf")
+        pb = QHBoxLayout(self.pconf_box)
+        pb.addWidget(self.pconf_lbl, 1)
+        pb.addWidget(self.b_conf)
+        pb.addWidget(self.b_zero_ref)
+        self.pconf_box.hide()
+
         body = QHBoxLayout()
         body.addWidget(lscroll, 0)
         body.addLayout(right, 1)
         root = QVBoxLayout(self)
         root.addLayout(row)
+        root.addWidget(self.pconf_box)
         root.addLayout(body, 1)
 
         self.history = []
@@ -340,7 +361,8 @@ class MotorTab(QWidget):
         if QMessageBox.question(
                 self, "Reiniciar o programa do ESP",
                 "Encerra o main.py (Ctrl-C) e faz o soft reset do MicroPython (Ctrl-D), que roda "
-                "o main.py de novo.\n\nO driver é desabilitado e a posição volta a 0 mm. "
+                "o main.py de novo.\n\nO driver é desabilitado. A posição salva é carregada de "
+                "novo, mas fica não confirmada (no firmware antigo volta a 0 mm). "
                 "Continuar?") != QMessageBox.Yes:
             return
         if self.cur and not self.cur[3]:
@@ -409,6 +431,16 @@ class MotorTab(QWidget):
                     != QMessageBox.Yes:
                 return
         self.send("ZERO")
+
+    def confirm_position(self):
+        if self.st.pconf == "I" and QMessageBox.question(
+                self, "Confirmar posição",
+                "A posição está INCERTA (o ESP desligou no meio de um movimento ou não havia "
+                f"posição salva).\n\nAceitar {self.st.pos:.4f} mm como a posição real?\n"
+                "O mais seguro é levar o eletrodo ao ponto de referência e zerar.") \
+                != QMessageBox.Yes:
+            return
+        self.send("CONF")
 
     def _here(self, spin):
         if self.st.pos is not None:
@@ -550,6 +582,11 @@ class MotorTab(QWidget):
         for w in (self.b_en, self.b_dis, self.b_zero, self.b_status, self.b_dist, self.b_pos,
                   self.b_vel, self.b_mp, *self.b_jog):
             w.setEnabled(ready)
+        # posição não confirmada com limites ligados: o ESP recusa movimentos
+        blocked = self.st.blocked()
+        for w in (self.b_dist, self.b_pos):
+            w.setEnabled(ready and not blocked)
+            w.setToolTip("Confirme a posição ou zere antes (limites ligados)" if blocked else "")
         self.b_acc.setEnabled(ready and st_new(self.st))
         has_lim = self.st.lim_known
         for w in (self.b_lim, self.b_lim_off, self.b_min_here, self.b_max_here):
@@ -558,8 +595,9 @@ class MotorTab(QWidget):
         # passo rápido: desabilita o que o ESP recusaria
         for s_mm, b in zip(JOG_STEPS, self.b_jog):
             ok = self.st.pos is None or self.st.allowed(self.st.pos + s_mm)
-            b.setEnabled(ready and ok)
-            b.setToolTip(f"DIST,{num(s_mm)}" + ("" if ok else " (passaria do limite)"))
+            b.setEnabled(ready and ok and not blocked)
+            b.setToolTip(f"DIST,{num(s_mm)}" + ("" if ok else " (passaria do limite)")
+                         + (" (posição não confirmada)" if blocked else ""))
         self.b_send.setEnabled(connected and c in ("ready", "mute"))
         self.cmd.setEnabled(connected)
         self.b_stop.setEnabled(c == "busy" and self.cur is not None and not self.cur[3])
@@ -570,8 +608,33 @@ class MotorTab(QWidget):
 
         st = self.st
         self.pos_lbl.setText(self.position_text())
-        self.pos_note.setText("" if st.new_fw or st.pos is None else
-                              "(do último texto recebido)")
+        warn = False
+        if st.pos is None:
+            note = ""
+        elif not st.new_fw:
+            note = "(do último texto recebido)"
+        elif st.pconf == "S":
+            note, warn = "NÃO CONFIRMADA (carregada da flash)", True
+        elif st.pconf == "I":
+            note, warn = "INCERTA", True
+        elif st.pconf == "C":
+            note = "confirmada"
+        else:
+            note = ""
+        self.pos_note.setText(note)
+        if self.pos_note.property("warn") != warn:
+            self.pos_note.setProperty("warn", warn)
+            self.pos_note.style().unpolish(self.pos_note)
+            self.pos_note.style().polish(self.pos_note)
+        show = connected and c not in ("repl", "off") and st.pconf in ("S", "I")
+        if show:
+            head = "Posição NÃO confirmada" if st.pconf == "S" else "Posição INCERTA"
+            tail = (" Com os limites ligados o ESP não move o motor até você confirmar ou zerar."
+                    if st.lim is not None else "")
+            self.pconf_lbl.setText(f"<b>{head}.</b> {html.escape(re.sub(r"^posicao (INCERTA|NAO confirmada):? ?", "", st.pconf_msg))}{tail}")
+            self.b_conf.setEnabled(ready)
+            self.b_zero_ref.setEnabled(ready)
+        self.pconf_box.setVisible(show)
         self.info["drv"].setText("–" if st.enabled is None else
                                  ("habilitado" if st.enabled else "desabilitado"))
         self.info["mp"].setText("–" if st.mp is None else f"1/{st.mp}")

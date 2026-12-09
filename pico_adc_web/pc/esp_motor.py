@@ -89,6 +89,14 @@ class MotorState:
         self.lim = None              # (min, max) ou None
         self.lim_known = False       # o firmware informou os limites (tem LIM)
         self.new_fw = False          # já chegou alguma linha @ST
+        # confiança na posição: "C" confirmada, "S" salva (falta confirmar),
+        # "I" incerta, None = firmware não informa
+        self.pconf = None
+        self.pconf_msg = ""          # último aviso do firmware sobre a posição
+
+    def blocked(self) -> bool:
+        """Com limites ligados o firmware só move com a posição confirmada."""
+        return self.lim is not None and self.pconf in ("S", "I")
 
     def allowed(self, target: float) -> bool:
         """Mesma regra do firmware: destino dentro dos limites, ou fora mas
@@ -111,6 +119,8 @@ class MotorState:
                 if len(f) > 6:
                     self.lim_known = True
                     self.lim = None if f[5] == "-" else (float(f[5]), float(f[6]))
+                if len(f) > 7 and f[7] in ("C", "S", "I"):
+                    self.pconf = f[7]
                 self.new_fw = True
                 self.res = 360 / 1.8 * self.mp / 2.0     # mesmo cálculo do firmware
                 return True
@@ -124,6 +134,12 @@ class MotorState:
             self.lim, self.lim_known, changed = (float(m.group(1)), float(m.group(2))), True, True
         elif "Limites: desligados" in line or "OK: limites desligados" in line:
             self.lim, self.lim_known, changed = None, True, True
+        if "Posicao: confirmada" in line or "OK: posicao atual definida como" in line                 or re.match(r"OK: posicao .*confirmada", line):
+            self.pconf, changed = "C", True
+        elif "posicao NAO confirmada" in line:
+            self.pconf, self.pconf_msg, changed = "S", line.replace("AVISO: ", ""), True
+        elif "posicao INCERTA" in line:
+            self.pconf, self.pconf_msg, changed = "I", line.replace("AVISO: ", ""), True
         if "Driver: HABILITADO" in line or "OK: driver habilitado" in line:
             self.enabled, changed = True, True
         elif "Driver: DESABILITADO" in line or "OK: driver desabilitado" in line \
@@ -189,6 +205,7 @@ class EspSim:
         self.line = ""
         self.enabled, self.pos, self.mp, self.vel, self.acc = True, 0.0, 16, 2.0, 20.0
         self.lim = None
+        self.pconf = "I"             # sem posição salva no primeiro início
         self.pending = []
         self.move = None             # (t0, duração, pos0, sentido, x(t), v(t))
         self.repl = False
@@ -199,8 +216,13 @@ class EspSim:
         self.out += (s + "\r\n").encode()
 
     def _boot(self):
+        """Reinício: a posição salva volta, mas sem confirmar."""
         self.repl = False
-        self.pos = 0.0
+        if not self.old:
+            if self.pconf == "C":
+                self.pconf = "S"
+        else:
+            self.pos = 0.0
         self._p("Configuracao carregada da flash.")
         self._p()
         self._p("=== CONTROLE LINEAR NEMA17 ===")
@@ -218,12 +240,19 @@ class EspSim:
         if self.old:
             return
         lim = "%.4f,%.4f" % self.lim if self.lim else "-,-"
-        self._p("@ST,%d,%.4f,%d,%.3f,%.1f,%s" % (self.enabled, self.pos, self.mp, self.vel, self.acc, lim))
+        self._p("@ST,%d,%.4f,%d,%.3f,%.1f,%s,%s"
+                % (self.enabled, self.pos, self.mp, self.vel, self.acc, lim, self.pconf))
 
     def _status(self):
         self._p("--- STATUS ---")
         self._p("Driver: " + ("HABILITADO" if self.enabled else "DESABILITADO"))
         self._p("Posicao atual: %.4f mm" % self.pos)
+        if not self.old:
+            self._p({"C": "Posicao: confirmada",
+                     "S": "AVISO: posicao NAO confirmada (carregada da flash: %.4f mm). "
+                          "Use CONF se o eixo nao foi mexido, ou ZERO no ponto de referencia." % self.pos,
+                     "I": "AVISO: posicao INCERTA: nao ha posicao salva. Use ZERO no ponto de "
+                          "referencia (ou CONF para aceitar %.4f mm)." % self.pos}[self.pconf])
         self._p("Micropasso: 1/%d (MS1=1 MS2=1 MS3=1)" % self.mp)
         self._p("Resolucao: %.2f micropassos/mm" % self.res)
         self._p("Velocidade: %.3f mm/s" % self.vel)
@@ -296,7 +325,14 @@ class EspSim:
                 self._p("OK: driver desabilitado")
             elif name == "ZERO":
                 self.pos = 0.0
+                self.pconf = "C"
                 self._p("OK: posicao atual definida como 0.0000 mm")
+            elif name == "CONF" and not self.old:
+                if self.pconf == "C":
+                    self._p("OK: posicao ja estava confirmada (%.4f mm)" % self.pos)
+                else:
+                    self.pconf = "C"
+                    self._p("OK: posicao %.4f mm confirmada" % self.pos)
             elif name in ("DIST", "POS"):
                 if len(args) != 1:
                     self._p(f"ERRO: uso -> {name},<mm>")
@@ -306,6 +342,10 @@ class EspSim:
                     self._p("ERRO: driver desabilitado. Use EN antes de mover.")
                 elif d == 0:
                     self._p("Distancia zero.")
+                elif self.lim and not self.old and self.pconf != "C":
+                    self._p("ERRO: posicao nao confirmada; com limites ligados o motor nao se move. "
+                            "Use ZERO no ponto de referencia ou CONF para aceitar %.4f mm." % self.pos)
+                    self.aborted = True
                 elif not self._lim_ok(self.pos + round(d * self.res) / self.res):
                     self.aborted = True
                 else:

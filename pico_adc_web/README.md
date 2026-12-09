@@ -199,7 +199,7 @@ A mesma janela tem uma segunda aba, **Motor (ESP32)**, que controla o motor de
 passo do eletrodo pelo ESP32-C3 (`../main.py`, MicroPython). A interface faz o
 mesmo que o mpremote: abre a porta serial do ESP, manda os comandos do
 `main.py` (`EN`, `DIS`, `ZERO`, `DIST,<mm>`, `POS,<mm>`, `VEL,<mm/s>`,
-`MP,<divisor>`, `ACC,<mm/s²>`, `LIM,<min>,<max>`, `STATUS`) e mostra as respostas. Pico e ESP ficam conectados
+`MP,<divisor>`, `ACC,<mm/s²>`, `LIM,<min>,<max>`, `CONF`, `STATUS`) e mostra as respostas. Pico e ESP ficam conectados
 ao mesmo tempo, cada um na sua porta.
 
 - **Porta do ESP32** e **Conectar**. Feche antes o mpremote: só um programa
@@ -213,14 +213,22 @@ ao mesmo tempo, cada um na sua porta.
   permitida (verde) e a posição do eletrodo (vermelha se estiver fora). Os
   botões de passo rápido que passariam do limite ficam desabilitados. Ao
   zerar a posição com limites ligados, a interface pede confirmação.
-- **Estado do motor**: posição (estimada enquanto se move, seguindo a rampa),
+- **Posição não confirmada**: depois de um reinício do ESP aparece uma faixa
+  amarela no alto da aba com **Confirmar posição salva** (`CONF`) e **Zerar
+  aqui (ponto de referência)** (`ZERO`). Com limites ligados, os botões de
+  movimento ficam desabilitados até uma das duas. Se a posição estiver
+  incerta (o ESP desligou no meio de um movimento), confirmar pede
+  confirmação.
+- **Estado do motor**: posição (estimada enquanto se move, seguindo a rampa,
+  e marcada como confirmada, NÃO CONFIRMADA ou INCERTA),
   driver, micropasso, velocidade, aceleração, limites e a folga até cada um. A posição também aparece na barra de status, nas
   duas abas.
 - **Console**: tudo o que o ESP responde e um campo para comandos livres,
   inclusive encadeados com `;`.
 - **Reiniciar programa**: Ctrl-C e Ctrl-D (soft reset do MicroPython, que roda
   o `main.py` de novo). Use se o ESP estiver no REPL (`>>>`). O driver volta
-  desabilitado e a posição volta a 0. Se o `main.py` não estiver gravado no
+  desabilitado e a posição salva volta, não confirmada (no `main.py` antigo
+  volta a 0). Se o `main.py` não estiver gravado no
   ESP: `mpremote cp main.py :main.py`.
 
 Os botões só ficam ativos quando o programa está pronto: um comando por vez.
@@ -255,9 +263,20 @@ Os botões só ficam ativos quando o programa está pronto: um comando por vez.
   limites), só são aceitos movimentos que se aproximem dela. Os limites são
   salvos no `config.json` e aparecem no `STATUS`.
 
-  **Atenção:** os limites são relativos ao zero, e a posição volta a 0 quando
-  o ESP reinicia. Depois de um reinício (ou de um `ZERO`), os limites só
-  valem fisicamente se o zero for feito de novo no mesmo ponto de referência.
+  **Atenção:** os limites são relativos ao zero. Depois de um `ZERO`, eles
+  só valem fisicamente se o zero for feito no mesmo ponto de referência.
+- **Posição salva na flash.** A posição é gravada no `posicao.json` ao fim de
+  cada movimento (e ao zerar); no início de cada movimento o arquivo marca
+  que um movimento começou, com o destino. Ao ligar, a posição salva é
+  carregada, mas **não confirmada**: o eixo pode ter sido mexido com o ESP
+  desligado. Se o ESP desligou no meio de um movimento, a posição fica
+  **incerta** (a real está entre a salva e o destino, mostrado no aviso); sem
+  arquivo, também fica incerta, em 0. `CONF` aceita a posição salva; `ZERO`
+  zera no ponto de referência e também confirma. **Com limites ligados, o
+  motor não se move enquanto a posição não for confirmada**
+  (`ERRO: posicao nao confirmada ...`, o resto da sequência é cancelado). Sem
+  limites, move normalmente e só avisa no `STATUS`. São duas gravações na
+  flash por movimento, o que leva alguns milissegundos antes da partida.
 - **Erros não derrubam o programa.** Qualquer erro inesperado num comando
   vira `ERRO: falha inesperada em '...'`, cancela o resto da sequência e o
   programa continua rodando (antes, só valores inválidos eram tratados e
@@ -265,8 +284,9 @@ Os botões só ficam ativos quando o programa está pronto: um comando por vez.
 - Ctrl-C durante um movimento agora também atualiza a posição antes de
   encerrar o programa.
 - Depois de cada linha de comando sai uma linha para a interface:
-  `@ST,<habilitado 0/1>,<posição mm>,<micropasso>,<velocidade mm/s>,<aceleração mm/s²>,<limite mín>,<limite máx>`
-  (limites `-,-` quando desligados).
+  `@ST,<habilitado 0/1>,<posição mm>,<micropasso>,<velocidade mm/s>,<aceleração mm/s²>,<limite mín>,<limite máx>,<posição C/S/I>`
+  (limites `-,-` quando desligados; posição `C` confirmada, `S` salva e não
+  confirmada, `I` incerta).
 
 Com o `main.py` antigo a aba também funciona: o estado é lido das mensagens de
 texto, e o PARAR manda Ctrl-C (o driver é desabilitado e o programa termina;

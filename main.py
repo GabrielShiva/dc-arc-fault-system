@@ -7,6 +7,9 @@ import select
 import sys
 
 ARQUIVO_CONFIG = "config.json"
+# Posicao salva a cada movimento (arquivo separado para nao regravar a
+# configuracao toda hora). Depois de um reinicio ela volta "nao confirmada".
+ARQUIVO_POSICAO = "posicao.json"
 
 # Byte que interrompe um movimento em andamento (enviado sozinho, sem Enter).
 # Ctrl-C tambem para, mas encerra o programa.
@@ -145,6 +148,15 @@ habilitado = False
 micropassos_mm = 0.0
 intervalo_step_us = 0
 posicao_mm = 0.0       # <--- NOVO: rastreia a posicao atual em mm
+# Confianca na posicao:
+#   "C" confirmada (ZERO ou CONF depois de ligar)
+#   "S" salva: carregada da flash, falta confirmar (o eixo pode ter sido
+#       mexido com o ESP desligado)
+#   "I" incerta: nao havia posicao salva, ou o ESP desligou no meio de um
+#       movimento (a posicao real esta entre a salva e o destino)
+# Com limites ligados, so se move com a posicao confirmada.
+estado_posicao = "I"
+destino_incerto = None # destino do movimento que foi cortado (estado "I")
 interrompido = False   # o ultimo movimento foi parado com CARACTERE_PARADA
 
 # Leitura da serial sem bloquear, usada durante o movimento
@@ -222,9 +234,64 @@ def destino_permitido(alvo_mm):
 
 
 def zerar_posicao():
-    """Define a posicao atual como origem (0.0 mm)."""
-    global posicao_mm
+    """Define a posicao atual como origem (0.0 mm) e a confirma."""
+    global posicao_mm, estado_posicao
     posicao_mm = 0.0
+    estado_posicao = "C"
+    salvar_posicao()
+
+
+def salvar_posicao(destino=None):
+    """Grava a posicao na flash. 'destino' != None marca que um movimento
+    vai comecar: se o ESP desligar antes do fim, no proximo inicio a
+    posicao fica incerta."""
+    d = {"posicao": posicao_mm, "movendo": destino is not None}
+    if destino is not None:
+        d["destino"] = destino
+    try:
+        with open(ARQUIVO_POSICAO, "w") as f:
+            json.dump(d, f)
+    except Exception as e:
+        print("AVISO: erro ao salvar a posicao: %s" % e)
+
+
+def carregar_posicao():
+    global posicao_mm, estado_posicao, destino_incerto
+    try:
+        with open(ARQUIVO_POSICAO, "r") as f:
+            d = json.load(f)
+        p = d.get("posicao")
+        if not isinstance(p, (int, float)) or not abs(p) < 1e6:
+            raise ValueError("posicao invalida")
+        posicao_mm = float(p)
+        if d.get("movendo"):
+            estado_posicao = "I"
+            dst = d.get("destino")
+            if isinstance(dst, (int, float)) and abs(dst) < 1e6:
+                destino_incerto = float(dst)
+        else:
+            estado_posicao = "S"
+    except OSError:
+        posicao_mm, estado_posicao = 0.0, "I"
+    except Exception as e:
+        print("Erro ao carregar a posicao:", e)
+        posicao_mm, estado_posicao = 0.0, "I"
+
+
+def descrever_posicao():
+    """Texto sobre a confianca na posicao (para STATUS e para o inicio)."""
+    if estado_posicao == "C":
+        return "Posicao: confirmada"
+    if estado_posicao == "S":
+        return ("AVISO: posicao NAO confirmada (carregada da flash: %.4f mm). "
+                "Use CONF se o eixo nao foi mexido, ou ZERO no ponto de referencia."
+                % posicao_mm)
+    if destino_incerto is not None:
+        return ("AVISO: posicao INCERTA: o ESP desligou durante um movimento de %.4f "
+                "para %.4f mm. Use ZERO no ponto de referencia (ou CONF para aceitar "
+                "%.4f mm)." % (posicao_mm, destino_incerto, posicao_mm))
+    return ("AVISO: posicao INCERTA: nao ha posicao salva. Use ZERO no ponto de "
+            "referencia (ou CONF para aceitar %.4f mm)." % posicao_mm)
 
 
 # ==========================================
@@ -290,6 +357,12 @@ def mover(distancia_mm):
         print("Distancia zero.")
         return
 
+    if limites_ativos() and estado_posicao != "C":
+        print("ERRO: posicao nao confirmada; com limites ligados o motor nao se move. "
+              "Use ZERO no ponto de referencia ou CONF para aceitar %.4f mm." % posicao_mm)
+        interrompido = True
+        return
+
     sinal = 1 if distancia_mm > 0 else -1
     # destino real (depois de arredondar para micropassos inteiros)
     if not destino_permitido(posicao_mm + sinal * round(abs(distancia_mm) * micropassos_mm)
@@ -326,6 +399,9 @@ def mover(distancia_mm):
     atrasos = 0
     frac = 0               # resto em ns que ainda nao virou us
     intervalo_us = cruzeiro_ns // 1000
+    # marca na flash que um movimento comecou (se o ESP desligar no meio,
+    # no proximo inicio a posicao fica incerta)
+    salvar_posicao(posicao_mm + sinal * distancia_comandada)
     gc.collect()           # coleta agora, nao no meio do movimento
 
     sleep_us(10)  # estabilizacao do DIR
@@ -373,6 +449,7 @@ def mover(distancia_mm):
         # Atualiza a posicao usando o deslocamento real executado (tambem se
         # o movimento for parado, inclusive por Ctrl-C)
         posicao_mm += sinal * feitos / micropassos_mm
+        salvar_posicao()
 
     duracao = ticks_diff(ticks_us(), t0) / 1e6
     if _descartados:
@@ -406,6 +483,7 @@ def mostrar_status():
     print("--- STATUS ---")
     print("Driver:", "HABILITADO" if habilitado else "DESABILITADO")
     print("Posicao atual: %.4f mm" % posicao_mm)
+    print(descrever_posicao())
     print("Micropasso: 1/%d (MS1=%d MS2=%d MS3=%d)" % (MICROPASSO, p[0], p[1], p[2]))
     print("Resolucao: %.2f micropassos/mm" % micropassos_mm)
     print("Velocidade: %.3f mm/s" % VELOCIDADE)
@@ -426,13 +504,16 @@ def mostrar_status():
 def status_maquina():
     """Linha para a interface do PC (nao precisa ser lida por pessoas):
     @ST,<habilitado 0/1>,<posicao mm>,<micropasso>,<velocidade mm/s>,<aceleracao mm/s2>,
-        <limite min mm>,<limite max mm>   (limites: "-" quando desligados)"""
+        <limite min mm>,<limite max mm>,<posicao C/S/I>
+    limites: "-" quando desligados; posicao: C confirmada, S salva (falta
+    confirmar), I incerta (ver estado_posicao)"""
     if limites_ativos():
         lim = "%.4f,%.4f" % (LIMITE_MIN, LIMITE_MAX)
     else:
         lim = "-,-"
-    print("@ST,%d,%.4f,%d,%.3f,%.1f,%s"
-          % (1 if habilitado else 0, posicao_mm, MICROPASSO, VELOCIDADE, ACELERACAO, lim))
+    print("@ST,%d,%.4f,%d,%.3f,%.1f,%s,%s"
+          % (1 if habilitado else 0, posicao_mm, MICROPASSO, VELOCIDADE, ACELERACAO, lim,
+             estado_posicao))
 
 
 def mostrar_ajuda():
@@ -440,6 +521,7 @@ def mostrar_ajuda():
     print("EN                    habilita o driver")
     print("DIS                   desabilita o driver")
     print("ZERO                  define o ponto atual como zero (0.0 mm)")
+    print("CONF                  confirma a posicao carregada da flash apos reiniciar")
     print("DIST,<mm>             move distancia relativa (negativo inverte)")
     print("POS,<mm>              move para posicao absoluta em relacao ao zero")
     print("MP,<divisor>          micropasso: 1, 2, 4, 8, 16")
@@ -457,7 +539,7 @@ def mostrar_ajuda():
 
 
 def executar(comando):
-    global VELOCIDADE, ACELERACAO, LIMITE_MIN, LIMITE_MAX
+    global VELOCIDADE, ACELERACAO, LIMITE_MIN, LIMITE_MAX, estado_posicao
 
     # Um CARACTERE_PARADA que chegou depois do fim do movimento fica no
     # comeco da proxima linha: e ignorado.
@@ -479,6 +561,13 @@ def executar(comando):
     elif nome == "ZERO":
         zerar_posicao()
         print("OK: posicao atual definida como 0.0000 mm")
+
+    elif nome == "CONF":
+        if estado_posicao == "C":
+            print("OK: posicao ja estava confirmada (%.4f mm)" % posicao_mm)
+        else:
+            estado_posicao = "C"
+            print("OK: posicao %.4f mm confirmada" % posicao_mm)
 
     elif nome == "DIST":
         if len(args) != 1:
@@ -590,6 +679,7 @@ def executar(comando):
 # INICIO
 # ==========================================
 carregar_config()
+carregar_posicao()
 aplicar_micropasso(MICROPASSO)
 habilitar(HABILITADO_INICIAL)
 
