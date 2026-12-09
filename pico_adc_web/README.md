@@ -5,7 +5,7 @@ em ping-pong** e envia as amostras brutas pela **USB serial** para o PC.
 O Pico não faz nenhum processamento: janela, FFT, tensão e corrente são
 calculadas no PC.
 
-> A versão anterior (página web, FFT e detector de arco no Pico) está na branch `main`.
+> A versão anterior (página web, FFT e detector de arco no Pico) está no histórico, no commit `28ae87d` (`git checkout 28ae87d -- pico_adc_web` para recuperá-la).
 
 ## Ligações
 
