@@ -5,3 +5,4 @@ wifi.cmake
 
 __pycache__/
 captura_*.csv
+*.padc

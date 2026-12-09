@@ -20,7 +20,7 @@ import serial
 from serial.tools import list_ports
 
 MAGIC = b"PADC"                  # 0x43444150 em little-endian
-HDR = struct.Struct("<4sIIHH")   # magic, seq, fs_hz, n, reserved
+HDR = struct.Struct("<4sIIHH")   # magic, seq, fs_hz, n, flags
 N = 4096
 FRAME_BYTES = HDR.size + 2 * N   # 8208
 PICO_VID = 0x2E8A
@@ -49,7 +49,10 @@ def main():
     t0 = t_win = time.perf_counter()
 
     with serial.Serial(port, timeout=0.2) as ser:   # baud é ignorado pela USB CDC
+        ser.write(b"X")                  # o Pico só envia entre "S" e "X"
+        time.sleep(0.05)
         ser.reset_input_buffer()
+        ser.write(b"S")
         print(f"Lendo {port} por {args.seconds:.0f} s...")
         while time.perf_counter() - t0 < args.seconds:
             chunk = ser.read(ser.in_waiting or 1)
@@ -100,6 +103,7 @@ def main():
                 win_bytes = win_frames = 0
                 t_win = now
 
+        ser.write(b"X")
     if out:
         out.close()
     elapsed = time.perf_counter() - t0

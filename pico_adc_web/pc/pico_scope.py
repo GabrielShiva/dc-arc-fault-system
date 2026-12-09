@@ -1,11 +1,19 @@
-"""Osciloscópio e analisador de espectro no PC para o firmware pico_adc_web (USB).
+"""Osciloscópio, analisador de espectro e gravador de sessões para o firmware
+pico_adc_web (USB).
 
-- Mostra em tempo real o último quadro recebido (4096 amostras) e o seu
-  espectro de amplitude (janela de Hann + FFT de 4096 pontos, até 90 kHz).
-- Três modos: tensão com DC, tensão sem a média do quadro e corrente
-  equivalente (offset fixo, padrão 1,65 V, e sensibilidade 0,259 V/A).
-  O espectro é sempre do sinal exibido.
-- Grava em CSV todos os quadros que chegam, enquanto continua exibindo.
+Captura por sessão:
+- Iniciar nova captura: manda o Pico começar a enviar e grava tudo num arquivo
+  novo (captura_AAAAMMDD_HHMMSS.padc) na pasta escolhida.
+- Pausar/Retomar: o Pico para/volta a enviar; o tempo continua correndo e os
+  dados seguem no mesmo arquivo.
+- Finalizar: o Pico para, o arquivo é fechado e a captura fica disponível na
+  linha do tempo, onde se navega quadro a quadro vendo sinal e espectro.
+- Abrir captura…: carrega um .padc anterior na linha do tempo.
+- Exportar CSV…: converte a captura aberta em CSV.
+
+Exibição: tensão com DC, tensão sem a média do quadro ou corrente equivalente
+(offset fixo, padrão 1,65 V, e 0,259 V/A); espectro de amplitude com janela
+de Hann e FFT de 4096 pontos, até 90 kHz.
 
 Uso:
     python pc/pico_scope.py
@@ -18,11 +26,11 @@ import sys
 import time
 
 import numpy as np
-from PySide6.QtCore import QSize, QTimer
+from PySide6.QtCore import QSettings, QSize, Qt, QTimer
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QComboBox, QDoubleSpinBox, QFileDialog,
                                QFormLayout, QFrame, QGridLayout, QHBoxLayout, QLabel, QMainWindow,
-                               QMessageBox, QPushButton, QRadioButton, QSpinBox, QVBoxLayout,
-                               QWidget)
+                               QMessageBox, QPushButton, QRadioButton, QScrollArea, QSlider, QSpinBox,
+                               QVBoxLayout, QWidget)
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg, NavigationToolbar2QT
 from matplotlib.figure import Figure
 
@@ -33,12 +41,15 @@ MODES = ["Tensão (com DC)", "Tensão sem a média", "Corrente"]
 UNITS = ["V", "V", "A"]
 F_MAX_DEFAULT = 90_000          # Hz
 PEAK_MIN_HZ = 500               # o maior pico é procurado acima disto (fora do lóbulo do DC/60 Hz)
+TIMELINE_POINTS = 3000          # pontos desenhados na linha do tempo (envoltória)
 
 CSS = """
 QFrame#panel { border: 1px solid palette(mid); border-radius: 8px; }
-QLabel.h { font-weight: 600; font-size: 13px; }
-QLabel.v { font-size: 15px; font-weight: 600; }
-QLabel.title { font-size: 15px; font-weight: 600; }
+QLabel[class="h"] { font-weight: 600; font-size: 13px; }
+QLabel[class="v"] { font-size: 15px; font-weight: 600; }
+QLabel[class="title"] { font-size: 15px; font-weight: 600; }
+QLabel#capstate[state="rec"] { color: #e8251a; font-weight: 700; }
+QLabel#capstate[state="pause"] { color: #e69500; font-weight: 700; }
 """
 
 
@@ -48,6 +59,11 @@ def fmt_si(x, unit):
 
 def fmt_f(f):
     return f"{f / 1000:.2f} kHz" if f >= 1000 else f"{f:.0f} Hz"
+
+
+def fmt_dur(s):
+    m, s = divmod(s, 60)
+    return f"{int(m)} min {s:04.1f} s" if m else f"{s:.2f} s"
 
 
 def label(text, cls):
@@ -93,38 +109,133 @@ class LivePlot:
             self.ax.draw_artist(self.line)
             self.canvas.blit(self.fig.bbox)
 
+    def invalidate(self):
+        """Rótulos mudaram: o próximo update redesenha o fundo inteiro."""
+        self.bg = None
+
     def full_redraw(self):
         self.canvas.draw()
+
+
+class Timeline:
+    """Linha do tempo da captura: RMS AC de cada quadro, pausas sombreadas e
+    um cursor no quadro exibido. Clicar leva o cursor ao instante clicado."""
+
+    def __init__(self, on_click):
+        self.fig = Figure(figsize=(8, 1.4), layout="constrained")
+        self.ax = self.fig.add_subplot()
+        self.ax.grid(True, alpha=0.3)
+        self.ax.set_xlabel("tempo na captura (s)")
+        self.canvas = FigureCanvasQTAgg(self.fig)
+        self.canvas.setMinimumHeight(130)
+        self.canvas.setMaximumHeight(170)
+        self.on_click = on_click
+        self.canvas.mpl_connect("button_press_event", self._click)
+        self.cursor = None
+        self.clear()
+
+    def _click(self, ev):
+        if ev.inaxes is self.ax and ev.xdata is not None and ev.button == 1:
+            self.on_click(ev.xdata)
+
+    def clear(self, msg="Inicie uma captura ou abra uma captura anterior."):
+        ax = self.ax
+        ax.cla()
+        ax.grid(True, alpha=0.3)
+        ax.set_yticks([])
+        ax.text(0.5, 0.5, msg, transform=ax.transAxes, ha="center", va="center", color="0.4")
+        self.cursor = None
+        self.canvas.draw_idle()
+
+    def show(self, t, y, pauses, duration, ylabel, cursor_t=None):
+        ax = self.ax
+        ax.cla()
+        ax.grid(True, alpha=0.3)
+        ax.set_xlabel("tempo na captura (s)")
+        ax.set_ylabel(ylabel, fontsize=8)
+        if len(t) > TIMELINE_POINTS:                   # envoltória: máximo por intervalo
+            k = math.ceil(len(t) / TIMELINE_POINTS)
+            pad = (-len(t)) % k
+            y = np.concatenate([y, np.full(pad, y[-1])]).reshape(-1, k).max(axis=1)
+            t = t[::k]
+        if len(t) > 2:                                # não liga a curva por cima das pausas
+            dt = np.diff(t)
+            gaps = np.nonzero(dt > max(5 * float(np.median(dt)), 0.05))[0] + 1
+            t = np.insert(np.asarray(t, dtype=float), gaps, np.nan)
+            y = np.insert(np.asarray(y, dtype=float), gaps, np.nan)
+        ax.plot(t, y, lw=0.8, color="#1f6fb2")
+        for a, b in pauses:
+            ax.axvspan(a, b, color="0.6", alpha=0.35, lw=0)
+        ax.set_xlim(0, max(duration, 1e-3))
+        ax.set_ylim(0, max(float(np.nanmax(y)) * 1.15, 1e-6) if len(y) else 1)
+        self.cursor = ax.axvline(cursor_t if cursor_t is not None else 0, color="#e8251a", lw=1.2)
+        self.cursor.set_visible(cursor_t is not None)
+        self.canvas.draw_idle()
+
+    def set_cursor(self, t):
+        if self.cursor is not None:
+            self.cursor.set_xdata([t, t])
+            self.cursor.set_visible(True)
+            self.canvas.draw_idle()
 
 
 class Scope(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Pico ADC — osciloscópio e espectro (USB)")
+        self.setWindowTitle("Pico ADC — osciloscópio, espectro e capturas (USB)")
         self.setStyleSheet(CSS)
+        self.settings = QSettings("pico_adc", "pico_scope")
+        self.folder = self.settings.value("pasta", "", type=str)
+
         self.reader = None
-        self.recorder = None
-        self.rec_path = ""
-        self.paused = False
+        self.writer = None              # sessão sendo gravada
+        self.cap_state = "idle"         # idle | rec | pause
+        self.cap_t0 = 0.0
+        self.s0 = None                  # seq do primeiro quadro da sessão
+        self.view = "live"              # live | review
+        self.ses = None                 # SessionFile aberta na linha do tempo
+        self.exporter = None
+        self.screen_paused = False
         self.shown_seq = None
-        self.y_span = 0.0               # escala do gráfico de tempo (modos sem DC)
-        self.s_top = None               # topo do espectro em dB
-        self.s_span = 0.0               # topo do espectro linear
         self.shown_frame = None
+        self.shown_tcap = None
+        self.y_span = 0.0
+        self.s_top = None
+        self.s_span = 0.0
         self.last_stats = (time.perf_counter(), 0, 0)
 
-        # ================= barra superior =================
-        self.port = QComboBox(minimumWidth=260)
+        # ================= linha 1: conexão e pasta =================
+        self.port = QComboBox(minimumWidth=240)
         self.b_refresh = QPushButton("Atualizar", clicked=self.refresh_ports)
         self.b_conn = QPushButton("Conectar", clicked=self.toggle_connect)
-        self.b_rec = QPushButton("Gravar CSV…", clicked=self.toggle_record, enabled=False)
-        self.b_pause = QPushButton("Pausar tela", checkable=True, toggled=self.set_paused)
-        top = QHBoxLayout()
-        top.addWidget(QLabel("Porta:"))
-        for w in (self.port, self.b_refresh, self.b_conn, self.b_rec):
-            top.addWidget(w)
-        top.addStretch()
-        top.addWidget(self.b_pause)
+        self.folder_lbl = QLabel()
+        self.folder_lbl.setMinimumWidth(200)
+        b_folder = QPushButton("Escolher pasta…", clicked=self.choose_folder)
+        self.b_screen = QPushButton("Pausar tela", checkable=True, toggled=self.set_screen_paused)
+        row1 = QHBoxLayout()
+        row1.addWidget(QLabel("Porta:"))
+        for w in (self.port, self.b_refresh, self.b_conn):
+            row1.addWidget(w)
+        row1.addSpacing(20)
+        row1.addWidget(QLabel("Pasta das capturas:"))
+        row1.addWidget(self.folder_lbl, 1)
+        row1.addWidget(b_folder)
+        row1.addWidget(self.b_screen)
+
+        # ================= linha 2: captura =================
+        self.b_start = QPushButton("Iniciar nova captura", clicked=self.start_capture)
+        self.b_pause = QPushButton("Pausar captura", clicked=self.toggle_pause_capture)
+        self.b_stop = QPushButton("Finalizar captura", clicked=self.finish_capture)
+        self.b_open = QPushButton("Abrir captura…", clicked=self.open_capture)
+        self.b_export = QPushButton("Exportar CSV…", clicked=self.toggle_export)
+        self.cap_lbl = QLabel("", objectName="capstate")
+        row2 = QHBoxLayout()
+        for w in (self.b_start, self.b_pause, self.b_stop):
+            row2.addWidget(w)
+        row2.addSpacing(20)
+        row2.addWidget(self.cap_lbl, 1)
+        row2.addWidget(self.b_open)
+        row2.addWidget(self.b_export)
 
         # ================= gráfico de tempo =================
         self.tplot = LivePlot(self, "#1f6fb2", "tempo no quadro (ms)")
@@ -207,6 +318,28 @@ class Scope(QMainWindow):
         p2.addStretch()
         panel2 = self.panel(p2)
 
+        # ================= linha do tempo =================
+        self.tl_title = label("Linha do tempo", "title")
+        self.timeline = Timeline(self.seek_time)
+        self.slider = QSlider(Qt.Horizontal, minimum=0, maximum=0, valueChanged=self.on_slider)
+        self.slider.setPageStep(10)
+        self.b_prev = QPushButton("◀", clicked=lambda: self.slider.setValue(self.slider.value() - 1))
+        self.b_next = QPushButton("▶", clicked=lambda: self.slider.setValue(self.slider.value() + 1))
+        for b in (self.b_prev, self.b_next):
+            b.setFixedWidth(36)
+            b.setAutoRepeat(True)
+        self.pos_lbl = QLabel("")
+        self.pos_lbl.setMinimumWidth(300)
+        nav = QHBoxLayout()
+        nav.addWidget(self.b_prev)
+        nav.addWidget(self.slider, 1)
+        nav.addWidget(self.b_next)
+        nav.addWidget(self.pos_lbl)
+        tl = QVBoxLayout()
+        tl.addWidget(self.tl_title)
+        tl.addWidget(self.timeline.canvas)
+        tl.addLayout(nav)
+
         # ================= montagem =================
         grid = QGridLayout()
         grid.addLayout(tbox, 0, 0)
@@ -214,32 +347,81 @@ class Scope(QMainWindow):
         grid.addLayout(sbox, 1, 0)
         grid.addWidget(panel2, 1, 1)
         grid.setColumnStretch(0, 1)
-        grid.setColumnMinimumWidth(1, 280)
+        grid.setColumnMinimumWidth(1, 300)
         grid.setRowStretch(0, 1)
         grid.setRowStretch(1, 1)
         root = QVBoxLayout()
-        root.addLayout(top)
+        root.addLayout(row1)
+        root.addLayout(row2)
         root.addLayout(grid, 1)
+        root.addLayout(tl)
         w = QWidget()
         w.setLayout(root)
         self.setCentralWidget(w)
         self.status = QLabel("Desconectado.")
-        self.rec_status = QLabel("")
+        self.side_status = QLabel("")
         self.statusBar().addWidget(self.status, 1)
-        self.statusBar().addPermanentWidget(self.rec_status)
-        self.resize(1280, 860)
+        self.statusBar().addPermanentWidget(self.side_status)
+        self.resize(1300, 980)
 
+        self.set_folder_label()
         self.refresh_ports()
         self.on_mode()
+        self.update_buttons()
         self.timer = QTimer(self, interval=40, timeout=self.tick)   # ~25 atualizações/s
         self.timer.start()
+        self.slow = QTimer(self, interval=1000, timeout=self.tick_slow)
+        self.slow.start()
 
     @staticmethod
     def panel(layout):
+        # Com rolagem: em telas baixas (notebook) o conteúdo não é cortado.
         fr = QFrame(objectName="panel")
         fr.setLayout(layout)
-        fr.setMinimumWidth(280)
-        return fr
+        sc = QScrollArea(widgetResizable=True, frameShape=QFrame.NoFrame)
+        sc.setWidget(fr)
+        sc.setMinimumWidth(300)
+        sc.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        return sc
+
+    # ------------------------------------------------------------------ estado dos botões
+    def update_buttons(self):
+        connected = self.reader is not None
+        capturing = self.cap_state != "idle"
+        exporting = self.exporter is not None
+        self.b_start.setEnabled(connected and not capturing)
+        self.b_pause.setEnabled(capturing)
+        self.b_pause.setText("Retomar captura" if self.cap_state == "pause" else "Pausar captura")
+        self.b_stop.setEnabled(capturing)
+        self.b_open.setEnabled(not capturing and not exporting)
+        self.b_export.setEnabled(exporting or (self.view == "review" and self.ses is not None))
+        self.b_export.setText("Cancelar exportação" if exporting else "Exportar CSV…")
+        self.port.setEnabled(not connected)
+        self.b_refresh.setEnabled(not connected)
+        self.b_conn.setText("Desconectar" if connected else "Conectar")
+        review = self.view == "review" and self.ses is not None
+        for wdg in (self.slider, self.b_prev, self.b_next):
+            wdg.setEnabled(review)
+        self.b_screen.setEnabled(self.view == "live")
+
+    def set_cap_label(self, text, state=""):
+        self.cap_lbl.setText(text)
+        self.cap_lbl.setProperty("state", state)
+        self.cap_lbl.style().unpolish(self.cap_lbl)
+        self.cap_lbl.style().polish(self.cap_lbl)
+
+    # ------------------------------------------------------------------ pasta
+    def set_folder_label(self):
+        self.folder_lbl.setText(self.folder or "(nenhuma pasta escolhida)")
+        self.folder_lbl.setToolTip(self.folder)
+
+    def choose_folder(self):
+        d = QFileDialog.getExistingDirectory(self, "Pasta das capturas", self.folder or os.getcwd())
+        if d:
+            self.folder = d
+            self.settings.setValue("pasta", d)
+            self.set_folder_label()
+        return bool(d)
 
     # ------------------------------------------------------------------ conexão
     def refresh_ports(self):
@@ -263,68 +445,196 @@ class Scope(QMainWindow):
             return
         self.reader = ps.StreamReader(src, on_frame=self.on_frame)
         self.reader.start()
+        self.reader.send(ps.CMD_STOP)            # garante que o Pico começa parado
         self.last_stats = (time.perf_counter(), 0, 0)
-        self.b_conn.setText("Desconectar")
-        self.port.setEnabled(False)
-        self.b_refresh.setEnabled(False)
-        self.b_rec.setEnabled(True)
-        self.status.setText(f"Lendo {ps.port_device(name)}… aguardando quadros.")
+        self.status.setText(f"Conectado a {ps.port_device(name)}. O Pico só envia durante uma captura.")
+        self.update_buttons()
 
     def disconnect(self, msg="Desconectado."):
-        if self.recorder:
-            self.stop_record()
+        if self.cap_state != "idle":
+            self.finish_capture()
         if self.reader:
+            self.reader.send(ps.CMD_STOP)
             self.reader.stop()
             self.reader.join(1.0)
             self.reader = None
-        self.b_conn.setText("Conectar")
-        self.port.setEnabled(True)
-        self.b_refresh.setEnabled(True)
-        self.b_rec.setEnabled(False)
         self.status.setText(msg)
+        self.update_buttons()
 
     def on_frame(self, fr):
         # Chamado na thread de leitura, para cada quadro recebido.
-        rec = self.recorder
-        if rec:
-            rec.put(fr)
-
-    # ------------------------------------------------------------------ gravação
-    def toggle_record(self):
-        if self.recorder:
-            self.stop_record()
+        wr = self.writer
+        if wr is None:
             return
-        default = time.strftime("captura_%Y%m%d_%H%M%S.csv")
-        path, _ = QFileDialog.getSaveFileName(self, "Gravar CSV", default, "CSV (*.csv)")
-        if not path:
-            return
-        rec = ps.CsvRecorder(path)
-        rec.start()
-        self.rec_path = path
-        self.recorder = rec
-        self.b_rec.setText("Parar gravação")
+        if self.s0 is None:
+            if not fr.flags & ps.FLAG_START:
+                return                           # sobra de antes do início
+            self.s0 = fr.seq
+        wr.put(fr)
 
-    def stop_record(self):
-        rec, self.recorder = self.recorder, None
-        self.b_rec.setText("Gravar CSV…")
-        self.rec_status.setText("Finalizando o arquivo…")
+    # ------------------------------------------------------------------ captura
+    def start_capture(self):
+        if not self.reader:
+            return
+        if not self.folder or not os.path.isdir(self.folder):
+            QMessageBox.information(self, "Pasta das capturas",
+                                    "Escolha a pasta onde as capturas serão salvas.")
+            if not self.choose_folder():
+                return
+        self.close_session()
+        path = os.path.join(self.folder, time.strftime("captura_%Y%m%d_%H%M%S") + ps.SES_EXT)
+        if os.path.exists(path):                 # duas capturas no mesmo segundo
+            path = path[:-len(ps.SES_EXT)] + time.strftime("_%f") + ps.SES_EXT
+        self.s0 = None
+        self.writer = ps.SessionWriter(path, {"origem": self.port.currentText()})
+        self.writer.start()
+        self.cap_state = "rec"
+        self.cap_t0 = time.perf_counter()
+        self.view = "live"
+        self.shown_seq = None
+        self.timeline.clear("Aguardando os primeiros quadros…")
+        self.reader.send(ps.CMD_START)
+        self.update_buttons()
+        self.tick_slow()
+
+    def toggle_pause_capture(self):
+        if self.cap_state == "rec":
+            self.reader.send(ps.CMD_STOP)
+            self.cap_state = "pause"
+        elif self.cap_state == "pause":
+            self.reader.send(ps.CMD_START)
+            self.cap_state = "rec"
+        self.update_buttons()
+        self.tick_slow()
+
+    def finish_capture(self):
+        if self.cap_state == "idle":
+            return
+        if self.reader:
+            self.reader.send(ps.CMD_STOP)
+        wr, self.writer = self.writer, None
+        self.cap_state = "idle"
+        self.set_cap_label("Finalizando o arquivo…")
         QApplication.processEvents()
-        rec.stop()
-        self.rec_status.setText("Gravado: " + self.rec_text(rec))
+        wr.stop()
+        if wr.error:
+            QMessageBox.warning(self, "Erro ao gravar", wr.error)
+        if wr.frames == 0:
+            try:
+                os.remove(wr.path)
+            except OSError:
+                pass
+            self.set_cap_label("Captura finalizada sem nenhum quadro recebido (arquivo descartado).")
+            self.timeline.clear()
+            self.update_buttons()
+            return
+        msg = f"Captura salva: {os.path.basename(wr.path)}"
+        if wr.dropped:
+            msg += f" · {wr.dropped} quadros não gravados (disco não acompanhou)"
+        self.load_session(wr.path)
+        self.set_cap_label(msg)
 
-    def rec_text(self, rec):
-        txt = (f"{os.path.basename(self.rec_path)} · {rec.frames} quadros · "
-               f"{rec.rows / 1e6:.2f} M linhas · {rec.size / 1e6:.1f} MB")
-        if rec.dropped:
-            txt += f" · {rec.dropped} quadros perdidos (disco não acompanhou)"
-        if rec.error:
-            txt += f" · ERRO: {rec.error}"
-        return txt
+    # ------------------------------------------------------------------ sessão na linha do tempo
+    def open_capture(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Abrir captura", self.folder or os.getcwd(),
+                                              f"Capturas (*{ps.SES_EXT})")
+        if path:
+            self.load_session(path)
+
+    def close_session(self):
+        if self.ses is not None:
+            self.ses.close()
+            self.ses = None
+
+    def load_session(self, path):
+        self.close_session()
+        self.side_status.setText("Abrindo a captura…")
+        QApplication.processEvents()
+        try:
+            ses = ps.SessionFile(path)
+            ses.rms()                            # calcula a envoltória uma vez
+        except Exception as e:
+            QMessageBox.warning(self, "Erro ao abrir a captura", str(e))
+            self.side_status.setText("")
+            return
+        self.ses = ses
+        self.view = "review"
+        self.screen_paused = False
+        self.b_screen.setChecked(False)
+        self.slider.blockSignals(True)
+        self.slider.setRange(0, len(ses) - 1)
+        self.slider.setValue(0)
+        self.slider.blockSignals(False)
+        self.tl_title.setText(f"Linha do tempo — {os.path.basename(path)} · {fmt_dur(ses.duration)} · "
+                              f"{len(ses)} quadros · {len(ses.pauses())} pausa(s)")
+        self.side_status.setText("")
+        self.draw_session_timeline()
+        self.update_buttons()
+        self.on_slider(0)
+
+    def timeline_values(self, rms_v):
+        """Converte a tensão RMS AC por quadro para a unidade do modo atual."""
+        if self.mode_group.checkedId() == 2:
+            return np.asarray(rms_v) / self.sens.value(), "I RMS AC (A)"
+        return np.asarray(rms_v), "V RMS AC (V)"
+
+    def draw_session_timeline(self):
+        s = self.ses
+        y, ylab = self.timeline_values(s.rms())
+        self.timeline.show(s.t, y, s.pauses(), s.duration, ylab, s.t[self.slider.value()])
+
+    def seek_time(self, t):
+        if self.view == "review" and self.ses is not None:
+            self.slider.setValue(self.ses.index_at(t))
+
+    def on_slider(self, i):
+        if self.view != "review" or self.ses is None:
+            return
+        s = self.ses
+        i = max(0, min(i, len(s) - 1))
+        self.show_frame(s.frame(i), t_cap=float(s.t[i]))
+        self.timeline.set_cursor(float(s.t[i]))
+        self.pos_lbl.setText(f"t = {s.t[i]:.4f} s de {s.duration:.2f} s · quadro {i + 1} de {len(s)}")
+
+    # ------------------------------------------------------------------ exportação
+    def toggle_export(self):
+        if self.exporter:
+            self.exporter.cancel()
+            self.exporter = None
+            self.side_status.setText("Exportação cancelada.")
+            self.update_buttons()
+            return
+        if self.ses is None:
+            return
+        src = self.ses.path
+        est = len(self.ses) * ps.N * 33 / 1e6
+        default = os.path.splitext(src)[0] + ".csv"
+        dst, _ = QFileDialog.getSaveFileName(self, f"Exportar CSV (~{est:.0f} MB)", default, "CSV (*.csv)")
+        if not dst:
+            return
+        self.exporter = ps.CsvExporter(src, dst)
+        self.exporter.start()
+        self.update_buttons()
+
+    def check_export(self):
+        ex = self.exporter
+        if ex is None:
+            return
+        if ex.running:
+            self.side_status.setText(f"Exportando CSV… {ex.progress * 100:.0f}%")
+            return
+        self.exporter = None
+        if ex.error:
+            self.side_status.setText(f"Erro na exportação: {ex.error}")
+        else:
+            self.side_status.setText(f"CSV exportado: {os.path.basename(ex.dst)} "
+                                     f"({os.path.getsize(ex.dst) / 1e6:.0f} MB)")
+        self.update_buttons()
 
     # ------------------------------------------------------------------ exibição
-    def set_paused(self, on):
-        self.paused = on
-        self.b_pause.setText("Continuar" if on else "Pausar tela")
+    def set_screen_paused(self, on):
+        self.screen_paused = on
+        self.b_screen.setText("Continuar tela" if on else "Pausar tela")
 
     def on_mode(self):
         m = self.mode_group.checkedId()
@@ -333,10 +643,17 @@ class Scope(QMainWindow):
         u = UNITS[m]
         self.tplot.ax.set_ylabel(["tensão no pino (V)", "tensão − média (V)", "corrente (A)"][m])
         db = self.s_scale.currentIndex() == 0
-        self.splot.ax.set_ylabel(f"amplitude (dB re 1 {u})" if db else f"amplitude de pico ({u})")
+        self.splot.ax.set_ylabel(f"dB re 1 {u}" if db else f"amplitude de pico ({u})")
+        self.tplot.invalidate()
+        self.splot.invalidate()
         self.y_span = 0.0
         self.s_top = None
         self.s_span = 0.0
+        # a linha do tempo também muda de unidade (V ou A)
+        if self.view == "review" and self.ses is not None:
+            self.draw_session_timeline()
+        else:
+            self.tick_slow()
         self.redraw()
 
     def signal(self, fr):
@@ -349,40 +666,71 @@ class Scope(QMainWindow):
         return (v - self.offset.value()) / self.sens.value()
 
     def redraw(self):
-        if self.reader and self.reader.latest is not None:
-            self.tick(force=True)
+        if self.shown_frame is not None:
+            self.show_frame(self.shown_frame, self.shown_tcap)
         else:
             self.tplot.full_redraw()
             self.splot.full_redraw()
 
-    def tick(self, force=False):
+    def tick(self):
         r = self.reader
-        if r is None:
-            return
-        if r.error:
+        if r is not None and r.error:
             self.disconnect(f"Conexão perdida: {r.error}")
             return
+        if self.view != "live" or r is None or self.screen_paused:
+            return
+        with r.lock:
+            fr = r.latest
+        if fr is None or fr.seq == self.shown_seq:
+            return
+        t_cap = (fr.seq - self.s0) * ps.N / fr.fs if (self.s0 is not None and self.cap_state != "idle") else None
+        self.show_frame(fr, t_cap)
+
+    def tick_slow(self):
+        """Uma vez por segundo: contadores, estado da captura e linha do tempo ao vivo."""
+        self.check_export()
+        r = self.reader
         now = time.perf_counter()
-        t0, b0, f0 = self.last_stats
-        if now - t0 >= 1.0:
-            self.stat["fps"].setText(f"{(r.frames - f0) / (now - t0):.1f}")
-            self.stat["kbs"].setText(f"{(r.bytes - b0) / (now - t0) / 1024:.0f} KB/s")
+        if r is not None:
+            t0, b0, f0 = self.last_stats
+            dt = max(now - t0, 1e-3)
+            self.stat["fps"].setText(f"{(r.frames - f0) / dt:.1f}")
+            self.stat["kbs"].setText(f"{(r.bytes - b0) / dt / 1024:.0f} KB/s")
             self.stat["skip"].setText(str(r.skipped))
             self.stat["bad"].setText(str(r.bad))
             self.last_stats = (now, r.bytes, r.frames)
-            if self.recorder:
-                self.rec_status.setText("Gravando: " + self.rec_text(self.recorder))
 
-        with r.lock:
-            fr = r.latest
-        if fr is None:
+        wr = self.writer
+        if wr is None or self.cap_state == "idle":
             return
-        if not force and (self.paused or fr.seq == self.shown_seq):
-            return
-        if force and self.paused and self.shown_seq is not None:
-            fr = self.shown_frame                     # pausado: redesenha o quadro congelado
+        el = now - self.cap_t0
+        st = "GRAVANDO" if self.cap_state == "rec" else "PAUSADA"
+        txt = (f"{st} · {os.path.basename(wr.path)} · {fmt_dur(el)} · {wr.frames} quadros · "
+               f"{wr.size / 1e6:.1f} MB")
+        if wr.dropped:
+            txt += f" · {wr.dropped} não gravados"
+        self.set_cap_label(txt, "rec" if self.cap_state == "rec" else "pause")
+
+        # a thread de gravação pode ter acrescentado a uma lista e ainda não à outra
+        n = min(len(wr.seqs), len(wr.rms))
+        if n and wr.fs and self.s0 is not None:
+            seqs = np.asarray(wr.seqs[:n], dtype=np.int64)
+            t = (seqs - self.s0) * (ps.N / wr.fs)
+            fsec = ps.N / wr.fs
+            pauses = []
+            for s in wr.starts[1:]:
+                i = int(np.searchsorted(seqs, s))
+                if 0 < i < n:
+                    pauses.append((float(t[i - 1] + fsec), float(t[i])))
+            y, ylab = self.timeline_values(wr.rms[:n])
+            dur = max(float(t[-1] + fsec), el if self.cap_state == "pause" else 0.0)
+            self.timeline.show(t, y, pauses, dur, ylab, float(t[-1]))
+            self.tl_title.setText(f"Linha do tempo — captura em andamento ({fmt_dur(dur)})")
+
+    def show_frame(self, fr, t_cap=None):
         self.shown_seq = fr.seq
         self.shown_frame = fr
+        self.shown_tcap = t_cap
         m = self.mode_group.checkedId()
         u = UNITS[m]
 
@@ -406,8 +754,10 @@ class Scope(QMainWindow):
                 self.y_span = need
             ylim = (-self.y_span, self.y_span)
         self.tplot.update(t_ms, y, (0.0, float(t_ms[-1])), ylim)
-        self.t_title.setText(f"Sinal — {MODES[m]} · quadro {fr.seq} · "
-                             f"t = {fr.first_sample / fr.fs:.3f} s desde o boot")
+        when = (f"t = {t_cap:.4f} s na captura" if t_cap is not None
+                else f"t = {fr.first_sample / fr.fs:.3f} s desde o boot")
+        src = "captura" if self.view == "review" else "ao vivo"
+        self.t_title.setText(f"Sinal ({src}) — {MODES[m]} · {when}")
 
         # ---- espectro ----
         f, amp = ps.amplitude_spectrum(y, fr.fs)
@@ -436,10 +786,14 @@ class Scope(QMainWindow):
             ylim = (0.0, self.s_span)
         self.splot.update(fk, sy, (0.0, fmax / 1000.0), ylim)
         self.s_title.setText(f"Espectro — {MODES[m]} · 0 a {fmax / 1000:g} kHz")
-        self.status.setText(f"Conectado · último quadro {fr.seq} · fs = {fr.fs / 1000:g} kS/s")
+        if self.view == "live" and self.reader is not None:
+            self.status.setText(f"Conectado · último quadro {fr.seq} · fs = {fr.fs / 1000:g} kS/s")
 
     def closeEvent(self, ev):
         self.disconnect()
+        if self.exporter:
+            self.exporter.cancel()
+        self.close_session()
         super().closeEvent(ev)
 
 

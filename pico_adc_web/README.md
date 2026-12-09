@@ -43,8 +43,14 @@ O LED pisca a 1 Hz quando o firmware está rodando.
    sozinho, sem buracos entre os blocos.
 3. A interrupção de fim de bloco só reaponta o canal para o início do seu buffer
    e registra qual buffer ficou pronto.
-4. O laço principal copia o bloco pronto mais recente, confere que o DMA não
-   voltou a escrever nele durante a cópia e envia o quadro pela USB.
+4. Enquanto o PC pedir (comando `S`), o laço principal copia o bloco pronto
+   mais recente, confere que o DMA não voltou a escrever nele durante a cópia
+   e envia o quadro pela USB. Com o comando `X` o envio para.
+
+O ADC e o DMA nunca param, mesmo sem envio: o contador de blocos `seq` é o
+relógio da aquisição, e por isso o tempo continua correndo durante uma pausa.
+Ao ligar, o Pico **não envia nada** até receber `S`; se o PC fechar a porta, o
+envio para sozinho. O LED pisca devagar (1 Hz) parado e rápido (5 Hz) enviando.
 
 Cada quadro tem 4096 amostras seguidas. Se a USB não acompanhar os 500 kS/s
 (cerca de 977 KB/s), blocos inteiros deixam de ser enviados; o salto no campo
@@ -52,16 +58,23 @@ Cada quadro tem 4096 amostras seguidas. Se a USB não acompanhar os 500 kS/s
 
 ## Protocolo (USB serial, little-endian)
 
-Só quadros binários são escritos na porta, sem nenhum texto. Cada quadro tem
+Comandos do PC para o Pico (1 byte ASCII; outros bytes são ignorados):
+
+| Byte | Ação |
+|---|---|
+| `S` | inicia ou retoma o envio de quadros |
+| `X` | para o envio |
+
+Do Pico para o PC só saem quadros binários, sem nenhum texto. Cada quadro tem
 8208 bytes:
 
 | Offset | Campo | Tipo | Conteúdo |
 |---|---|---|---|
 | 0 | `magic` | uint32 | `0x43444150` (bytes `PADC`) |
-| 4 | `seq` | uint32 | número do bloco do DMA, desde 1 |
+| 4 | `seq` | uint32 | número do bloco do DMA desde o boot (começa em 1) |
 | 8 | `fs_hz` | uint32 | taxa de amostragem (500000) |
 | 12 | `n` | uint16 | amostras no quadro (4096) |
-| 14 | `reserved` | uint16 | 0 |
+| 14 | `flags` | uint16 | bit 0 = primeiro quadro depois de um `S` |
 | 16 | amostras | 4096 × uint16 | código bruto do ADC (0 a 4095) |
 
 Para sincronizar, procure `PADC` e leia 8208 bytes a partir dele. As amostras
@@ -84,8 +97,8 @@ python tools/usb_rate_test.py            # procura o Pico sozinho
 python tools/usb_rate_test.py COM5 -t 30 -o captura.bin
 ```
 
-Mostra KB/s, quadros/s, blocos pulados e o código mínimo, médio e máximo do
-último quadro. Com `-o`, grava os quadros válidos num arquivo no mesmo formato
+Manda `S` ao começar e `X` ao terminar. Mostra KB/s, quadros/s, blocos
+pulados e o código mínimo, médio e máximo do último quadro. Com `-o`, grava os quadros válidos num arquivo no mesmo formato
 acima.
 
 ## Osciloscópio no PC (`pc/`)
@@ -95,39 +108,45 @@ pip install -r pc/requirements.txt
 python pc/pico_scope.py
 ```
 
-- Escolha a porta do Pico (aparece primeiro na lista) e clique em **Conectar**.
-  Sem placa, use **Simulador (sem placa)**: 60 Hz de 3 A de pico com ruído e
-  alguns blocos pulados.
-- **Exibir:**
-  - *Tensão (com DC)*: `v = código × 3,3 / 4096`, escala fixa de 0 a 3,3 V
-  - *Tensão sem a média*: `v − média(v)` do próprio quadro
-  - *Corrente*: `(v − offset) / sensibilidade`, com offset fixo (padrão 1,650 V)
-    e sensibilidade 0,259 V/A, ambos ajustáveis
-- **Espectro** (gráfico de baixo): espectro de amplitude do sinal exibido,
-  com janela de Hann periódica e FFT de 4096 pontos, de 0 a 90 kHz (ajustável
-  até fs/2). A amplitude é de pico, na unidade do sinal (V ou A): a janela é
-  compensada por `2 / soma(w)`, então uma senoide de amplitude A aparece com
-  altura ≈ A (até 1,4 dB a menos se cair entre dois bins). Escala em dB
-  (re 1 V ou 1 A) ou linear. O painel ao lado mostra Δf e o maior pico acima
-  de 500 Hz. Em `pc/pico_stream.py`, `amplitude_spectrum(x, fs)` faz a mesma
-  conta para usar em análises próprias.
-- **Gravar CSV…** grava *todos* os quadros recebidos enquanto a tela continua
-  atualizando. A gravação roda num processo separado; se o disco não
-  acompanhar, os quadros perdidos aparecem no status.
-- **Pausar tela** congela o gráfico (a gravação continua); a barra do
+### Captura por sessão
+
+1. Escolha a porta do Pico (aparece primeiro na lista) e clique em **Conectar**.
+   Sem placa, use **Simulador (sem placa)**: imita o firmware, inclusive os
+   comandos, com 60 Hz de amplitude variável, tons de 20 e 47,5 kHz, ruído e
+   alguns blocos pulados.
+2. **Escolher pasta…**: pasta onde as capturas são salvas (é lembrada entre
+   execuções).
+3. **Iniciar nova captura**: manda `S` ao Pico e grava tudo num arquivo novo,
+   `captura_AAAAMMDD_HHMMSS.padc`. O sinal e o espectro aparecem ao vivo, e a
+   linha do tempo vai crescendo.
+4. **Pausar captura** / **Retomar captura**: manda `X` / `S`. O tempo continua
+   correndo (o ADC do Pico não para) e os dados seguem no mesmo arquivo; a
+   pausa aparece sombreada na linha do tempo.
+5. **Finalizar captura**: manda `X`, fecha o arquivo e abre a captura na linha
+   do tempo.
+6. **Abrir captura…** carrega um `.padc` anterior. **Exportar CSV…** converte a
+   captura aberta em CSV (num processo separado, com progresso na barra de
+   status).
+
+Na linha do tempo, a curva é a tensão RMS AC de cada quadro (ou a corrente RMS
+AC, no modo corrente). Para navegar: arraste o controle deslizante, clique na
+curva, use os botões ◀ ▶ ou, com o controle selecionado, as teclas ← → (quadro a quadro) e Page Up/Down
+(10 quadros). Sinal e espectro mostram o quadro do cursor.
+
+### Exibição
+
+- *Tensão (com DC)*: `v = código × 3,3 / 4096`, escala fixa de 0 a 3,3 V
+- *Tensão sem a média*: `v − média(v)` do próprio quadro
+- *Corrente*: `(v − offset) / sensibilidade`, com offset fixo (padrão 1,650 V)
+  e sensibilidade 0,259 V/A, ambos ajustáveis
+- **Espectro**: espectro de amplitude do sinal exibido, com janela de Hann
+  periódica e FFT de 4096 pontos, de 0 a 90 kHz (ajustável até fs/2). A
+  amplitude é de pico, na unidade do sinal (V ou A): a janela é compensada por
+  `2 / soma(w)`, então uma senoide de amplitude A aparece com altura ≈ A (até
+  1,4 dB a menos se cair entre dois bins). Escala em dB (re 1 V ou 1 A) ou
+  linear. O painel ao lado mostra Δf e o maior pico acima de 500 Hz.
+- **Pausar tela** congela o gráfico ao vivo (a gravação continua); a barra do
   matplotlib permite dar zoom.
-
-Formato do CSV (uma linha por amostra):
-
-| Coluna | Conteúdo |
-|---|---|
-| `amostra` | índice absoluto desde o boot do Pico: `(seq − 1) × 4096 + i` |
-| `t_s` | `amostra / fs`; um salto no tempo = blocos que não chegaram |
-| `codigo` | código bruto do ADC (0 a 4095) |
-| `tensao_v` | `codigo × 3,3 / 4096` |
-
-O CSV é grande: cerca de 134 KB por quadro, ou seja, ~13 MB/s a 95 quadros/s
-(~47 GB por hora). Para ler em Python: `pico_stream.read_csv(caminho)`.
 
 A 500 kS/s, Δf = 122 Hz: com o lóbulo da janela de Hann (±2 bins), o 60 Hz
 e o DC se misturam nos primeiros bins. O espectro é útil a partir de ~500 Hz
@@ -136,6 +155,43 @@ e o DC se misturam nos primeiros bins. O espectro é útil a partir de ~500 Hz
 Os números do painel são de um quadro só. A 500 kS/s um quadro dura
 8,2 ms, menos de um ciclo de 60 Hz, então média e RMS variam de quadro para
 quadro conforme o trecho capturado.
+
+### Arquivo de captura (`.padc`)
+
+```
+b"PADCSES1" | uint32: tamanho do JSON | JSON (metadados) | quadros...
+```
+
+Os quadros são gravados exatamente como chegam pela USB (8208 bytes cada,
+formato da tabela acima), um atrás do outro. São ~8 KB por quadro (~0,8 MB/s a
+95 quadros/s, ~2,9 GB por hora). O instante de cada quadro na captura é
+`(seq − seq do primeiro quadro) × 4096 / fs`; pausas e blocos que não chegaram
+aparecem como saltos de `seq`, e as pausas se distinguem pelo bit 0 de `flags`.
+
+Para usar em Python:
+
+```python
+import sys; sys.path.insert(0, "pc")
+import pico_stream as ps
+
+ses = ps.SessionFile("captura_20261208_153000.padc")
+fr = ses.frame(100)                    # Frame: seq, fs, codes, flags
+t = ses.t[100]                         # instante do quadro na captura (s)
+f, amp = ps.amplitude_spectrum(fr.volts, ses.fs)
+todos = ses.data["codes"]              # memmap (quadros x 4096), sem carregar tudo
+```
+
+### CSV exportado
+
+| Coluna | Conteúdo |
+|---|---|
+| `amostra` | índice da amostra desde o início da captura |
+| `t_s` | `amostra / fs`; saltos no tempo = pausas ou blocos que não chegaram |
+| `codigo` | código bruto do ADC (0 a 4095) |
+| `tensao_v` | `codigo × 3,3 / 4096` |
+
+O CSV é ~16 vezes maior que o `.padc` (~134 KB por quadro). Para ler em
+Python: `pico_stream.read_csv(caminho)`.
 
 ## Ajustes
 
