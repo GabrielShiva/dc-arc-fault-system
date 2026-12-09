@@ -131,7 +131,24 @@ python pc/pico_scope.py
 Na linha do tempo, a curva é a tensão RMS AC de cada quadro (ou a corrente RMS
 AC, no modo corrente). Para navegar: arraste o controle deslizante, clique na
 curva, use os botões ◀ ▶ ou, com o controle selecionado, as teclas ← → (quadro a quadro) e Page Up/Down
-(10 quadros). Sinal e espectro mostram o quadro do cursor.
+(10 quadros). Sinal e espectro mostram o quadro do cursor. Na linha do tempo
+a roda do mouse aproxima ou afasta no tempo, arrastar com o botão direito
+desloca o trecho e duplo clique volta à captura inteira.
+
+**Navegar nos gráficos de sinal e espectro:**
+
+- roda do mouse: aproxima/afasta no eixo x, em torno do ponteiro (Shift: só
+  no eixo y; Ctrl: nos dois);
+- arrastar com o botão esquerdo: desloca a vista;
+- duplo clique ou o botão Início (casinha) da barra: volta à escala
+  automática.
+
+Com a vista ajustada à mão (aparece "zoom manual" no canto), os quadros novos
+continuam chegando mas não mudam a escala. Passando o mouse sobre o gráfico,
+um cursor mostra o valor da curva: no sinal, o tempo e o valor da amostra; no
+espectro, a frequência e a amplitude do pico mais próximo (± 6 pixels). A lupa
+e a mãozinha da barra do matplotlib também funcionam. Trocar o modo de
+exibição volta à escala automática.
 
 ### Exibição
 

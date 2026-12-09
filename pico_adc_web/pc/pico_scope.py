@@ -76,42 +76,136 @@ def label(text, cls):
     return lab
 
 
+ZOOM_STEP = 1.25                # fator por "clique" da roda do mouse
+SNAP_PX = 6                     # o cursor do espectro procura o pico a ± tantos pixels
+
+
+def zoom_lims(lo, hi, center, factor):
+    """Novos limites com 'center' fixo na tela (factor > 1 aproxima)."""
+    return center - (center - lo) / factor, center + (hi - center) / factor
+
+
+class NavToolbar(NavigationToolbar2QT):
+    """Barra do matplotlib cujo botão Início volta à escala automática."""
+
+    def __init__(self, canvas, parent, on_home):
+        super().__init__(canvas, parent)
+        self._on_home = on_home
+
+    def home(self, *_args):
+        self._on_home()
+
+
 class LivePlot:
     """Gráfico do matplotlib atualizado por blitting: o fundo (eixos, grade,
     rótulos) só é redesenhado quando os limites mudam; nos outros quadros
-    só a curva é redesenhada."""
+    só a curva (e o cursor de leitura) é redesenhada.
 
-    def __init__(self, parent, color, xlabel):
+    Navegação: roda do mouse aproxima/afasta no eixo x (Shift: eixo y,
+    Ctrl: os dois), arrastar com o botão esquerdo desloca, duplo clique
+    (ou o botão Início da barra) volta à escala automática. Com a vista
+    ajustada à mão, os quadros novos não mudam a escala. Passando o mouse,
+    um cursor mostra o valor da curva (no espectro, o pico mais próximo)."""
+
+    def __init__(self, parent, color, xlabel, snap_peak=False):
         self.fig = Figure(figsize=(8, 3), layout="constrained")
         self.ax = self.fig.add_subplot()
         self.ax.grid(True, alpha=0.3)
         self.ax.set_xlabel(xlabel)
         (self.line,) = self.ax.plot([], [], lw=0.9, color=color, animated=True)
+        # cursor de leitura
+        self.vline = self.ax.axvline(0, color=theme.MUTED, lw=0.8, ls="--", animated=True, visible=False)
+        (self.dot,) = self.ax.plot([], [], "o", ms=5, color=color, mec=theme.TEXT, mew=0.8,
+                                   animated=True, visible=False)
+        self.readout = self.ax.text(0.01, 0.97, "", transform=self.ax.transAxes, va="top", ha="left",
+                                    fontsize=8.5, color=theme.TEXT, animated=True, visible=False,
+                                    bbox=dict(boxstyle="round,pad=0.35", fc=theme.PANEL,
+                                              ec=theme.ACCENT_DIM, lw=0.8))
+        self.manual_note = self.ax.text(0.995, 0.97, "zoom manual · duplo clique volta",
+                                        transform=self.ax.transAxes, va="top", ha="right",
+                                        fontsize=7.5, color=theme.ACCENT, visible=False)
+        self.fmt = lambda x, y: f"x = {x:.4g} · y = {y:.4g}"
+        self.snap_peak = snap_peak
         self.canvas = FigureCanvasQTAgg(self.fig)
-        self.toolbar = NavigationToolbar2QT(self.canvas, parent)
+        self.toolbar = NavToolbar(self.canvas, parent, self.reset_view)
         self.toolbar.setIconSize(QSize(16, 16))
         self.bg = None
+        self.user = False            # vista ajustada à mão (roda, arrasto ou barra)
+        self.auto = None             # últimos limites automáticos aplicados
+        self.mouse_x = None
+        self.drag = None
         self.canvas.mpl_connect("draw_event", self._on_draw)
+        self.canvas.mpl_connect("scroll_event", self._on_scroll)
+        self.canvas.mpl_connect("button_press_event", self._on_press)
+        self.canvas.mpl_connect("button_release_event", self._on_release)
+        self.canvas.mpl_connect("motion_notify_event", self._on_motion)
+        self.canvas.mpl_connect("axes_leave_event", self._on_leave)
+        self.canvas.mpl_connect("figure_leave_event", self._on_leave)
+
+    # ---------------------------------------------------------------- desenho
+    def _lims(self):
+        return tuple(map(float, self.ax.get_xlim())), tuple(map(float, self.ax.get_ylim()))
 
     def _on_draw(self, _ev):
         self.bg = self.canvas.copy_from_bbox(self.fig.bbox)
+        self._draw_dynamic()
+
+    def _draw_dynamic(self):
         self.ax.draw_artist(self.line)
+        self._place_cursor()
+        for a in (self.vline, self.dot, self.readout):
+            if a.get_visible():
+                self.ax.draw_artist(a)
+
+    def _blit(self):
+        if self.bg is None:
+            self.canvas.draw()
+            return
+        self.canvas.restore_region(self.bg)
+        self._draw_dynamic()
+        self.canvas.blit(self.fig.bbox)
+
+    def _place_cursor(self):
+        """Posiciona o cursor de leitura no ponto da curva sob o mouse."""
+        x, y = self.line.get_data()
+        show = self.mouse_x is not None and self.drag is None and len(x) > 1
+        if show:
+            x, y = np.asarray(x), np.asarray(y)
+            k = int(np.clip(np.searchsorted(x, self.mouse_x), 1, len(x) - 1))
+            k = k - 1 if abs(x[k - 1] - self.mouse_x) < abs(x[k] - self.mouse_x) else k
+            if self.snap_peak:
+                x0, x1 = self.ax.get_xlim()
+                half = SNAP_PX * (x1 - x0) / max(self.ax.bbox.width, 1)
+                a = int(np.searchsorted(x, self.mouse_x - half))
+                b = int(np.searchsorted(x, self.mouse_x + half, side="right"))
+                if b > a:
+                    k = a + int(np.argmax(y[a:b]))
+            self.vline.set_xdata([x[k], x[k]])
+            self.dot.set_data([x[k]], [y[k]])
+            self.readout.set_text(self.fmt(float(x[k]), float(y[k])))
+        for a in (self.vline, self.dot, self.readout):
+            a.set_visible(show)
 
     def update(self, x, y, xlim=None, ylim=None):
         self.line.set_data(x, y)
+        cur = self._lims()
+        if not self.user and self.auto is not None and cur != self.auto:
+            self.user = True             # mudou pela barra do matplotlib (lupa ou mãozinha)
+            self.manual_note.set_visible(True)
+            self.bg = None
         changed = False
-        if xlim is not None and tuple(self.ax.get_xlim()) != tuple(xlim):
-            self.ax.set_xlim(*xlim)
-            changed = True
-        if ylim is not None and tuple(self.ax.get_ylim()) != tuple(ylim):
-            self.ax.set_ylim(*ylim)
-            changed = True
+        if not self.user:
+            if xlim is not None and cur[0] != tuple(map(float, xlim)):
+                self.ax.set_xlim(*xlim)
+                changed = True
+            if ylim is not None and cur[1] != tuple(map(float, ylim)):
+                self.ax.set_ylim(*ylim)
+                changed = True
+            self.auto = self._lims()
         if changed or self.bg is None:
             self.canvas.draw()                       # fundo novo (e a curva, em _on_draw)
         else:
-            self.canvas.restore_region(self.bg)
-            self.ax.draw_artist(self.line)
-            self.canvas.blit(self.fig.bbox)
+            self._blit()
 
     def invalidate(self):
         """Rótulos mudaram: o próximo update redesenha o fundo inteiro."""
@@ -120,10 +214,82 @@ class LivePlot:
     def full_redraw(self):
         self.canvas.draw()
 
+    # ---------------------------------------------------------------- navegação
+    def _set_manual(self, xlim=None, ylim=None):
+        if xlim is not None:
+            self.ax.set_xlim(*xlim)
+        if ylim is not None:
+            self.ax.set_ylim(*ylim)
+        self.user = True
+        self.manual_note.set_visible(True)
+        self.canvas.draw_idle()
+
+    def reset_view(self, redraw=True):
+        """Volta à escala automática (aplicada no próximo quadro)."""
+        self.user = False
+        self.auto = None
+        self.manual_note.set_visible(False)
+        self.bg = None
+        if self.toolbar.mode:                        # sai da lupa/mãozinha da barra
+            (self.toolbar.zoom if "zoom" in str(self.toolbar.mode) else self.toolbar.pan)()
+        if redraw:
+            self.redraw_hook()
+
+    def redraw_hook(self):
+        """Substituída pela janela: redesenha o quadro atual."""
+        self.canvas.draw_idle()
+
+    def _on_scroll(self, ev):
+        if ev.inaxes is not self.ax or self.toolbar.mode:
+            return
+        f = ZOOM_STEP if ev.button == "up" else 1 / ZOOM_STEP
+        key = ev.key or ""
+        (x0, x1), (y0, y1) = self._lims()
+        xl = yl = None
+        if "shift" not in key or "control" in key:
+            xl = zoom_lims(x0, x1, ev.xdata, f)
+        if "shift" in key or "control" in key:
+            yl = zoom_lims(y0, y1, ev.ydata, f)
+        self._set_manual(xl, yl)
+
+    def _on_press(self, ev):
+        if ev.inaxes is not self.ax or self.toolbar.mode or ev.button != 1:
+            return
+        if ev.dblclick:
+            self.drag = None
+            self.reset_view()
+            return
+        self.drag = (ev.x, ev.y) + self._lims()
+
+    def _on_release(self, _ev):
+        if self.drag is not None:
+            self.drag = None
+            self._blit()
+
+    def _on_motion(self, ev):
+        if self.drag is not None:
+            px, py, (x0, x1), (y0, y1) = self.drag
+            if ev.x is None or ev.y is None:
+                return
+            bb = self.ax.bbox
+            dx = (ev.x - px) * (x1 - x0) / max(bb.width, 1)
+            dy = (ev.y - py) * (y1 - y0) / max(bb.height, 1)
+            self._set_manual((x0 - dx, x1 - dx), (y0 - dy, y1 - dy))
+            return
+        self.mouse_x = ev.xdata if ev.inaxes is self.ax else None
+        self._blit()
+
+    def _on_leave(self, _ev):
+        if self.mouse_x is not None:
+            self.mouse_x = None
+            self._blit()
+
 
 class Timeline:
     """Linha do tempo da captura: RMS AC de cada quadro, pausas sombreadas e
-    um cursor no quadro exibido. Clicar leva o cursor ao instante clicado."""
+    um cursor no quadro exibido. Clicar leva o cursor ao instante clicado.
+    Roda do mouse aproxima/afasta no tempo, arrastar com o botão direito
+    desloca, duplo clique volta à captura inteira."""
 
     def __init__(self, on_click):
         self.fig = Figure(figsize=(8, 1.4), layout="constrained")
@@ -135,16 +301,60 @@ class Timeline:
         self.canvas.setMaximumHeight(170)
         self.on_click = on_click
         self.canvas.mpl_connect("button_press_event", self._click)
+        self.canvas.mpl_connect("button_release_event", self._release)
+        self.canvas.mpl_connect("motion_notify_event", self._motion)
+        self.canvas.mpl_connect("scroll_event", self._scroll)
         self.cursor = None
+        self.xview = None            # trecho aproximado (None = captura inteira)
+        self.duration = 0.0
+        self.drag = None
         self.clear()
 
     def _click(self, ev):
-        if ev.inaxes is self.ax and ev.xdata is not None and ev.button == 1:
+        if ev.inaxes is not self.ax or ev.xdata is None:
+            return
+        if ev.button == 1 and ev.dblclick:
+            self.xview = None
+            self.ax.set_xlim(0, max(self.duration, 1e-3))
+            self.canvas.draw_idle()
+        elif ev.button == 1:
             self.on_click(ev.xdata)
+        elif ev.button == 3:
+            self.drag = (ev.x, *self.ax.get_xlim())
+
+    def _release(self, _ev):
+        self.drag = None
+
+    def _motion(self, ev):
+        if self.drag is None or ev.x is None:
+            return
+        px, x0, x1 = self.drag
+        dx = (ev.x - px) * (x1 - x0) / max(self.ax.bbox.width, 1)
+        self._set_view(x0 - dx, x1 - dx)
+
+    def _scroll(self, ev):
+        if ev.inaxes is not self.ax or ev.xdata is None or self.duration <= 0:
+            return
+        f = ZOOM_STEP if ev.button == "up" else 1 / ZOOM_STEP
+        self._set_view(*zoom_lims(*self.ax.get_xlim(), ev.xdata, f))
+
+    def _set_view(self, a, b):
+        span = b - a
+        if span >= self.duration:                    # afastou até a captura inteira
+            self.xview = None
+            a, b = 0.0, max(self.duration, 1e-3)
+        else:
+            a = min(max(a, 0.0), self.duration - span)
+            b = a + span
+            self.xview = (a, b)
+        self.ax.set_xlim(a, b)
+        self.canvas.draw_idle()
 
     def clear(self, msg="Inicie uma captura ou abra uma captura anterior."):
         ax = self.ax
         ax.cla()
+        self.xview = None
+        self.duration = 0.0
         ax.grid(True, alpha=0.3)
         ax.set_yticks([])
         ax.text(0.5, 0.5, msg, transform=ax.transAxes, ha="center", va="center", color=theme.MUTED)
@@ -171,7 +381,12 @@ class Timeline:
         for a, b in pauses:
             ax.axvspan(a, b, color="#3a3a42", alpha=0.6, lw=0)
         self.draw_events(events)
-        ax.set_xlim(0, max(duration, 1e-3))
+        self.duration = duration
+        if self.xview is not None and self.xview[1] <= duration:
+            ax.set_xlim(*self.xview)
+        else:
+            self.xview = None
+            ax.set_xlim(0, max(duration, 1e-3))
         ax.set_ylim(0, max(float(np.nanmax(y)) * 1.15, 1e-6) if len(y) else 1)
         self.cursor = ax.axvline(cursor_t if cursor_t is not None else 0, color=theme.ACCENT, lw=1.2)
         self.cursor.set_visible(cursor_t is not None)
@@ -265,8 +480,7 @@ class Scope(QMainWindow):
         self.tplot = LivePlot(self, theme.ACCENT, "tempo no quadro (ms)")
         self.t_title = label("Sinal", "title")
         tbox = QVBoxLayout()
-        tbox.addWidget(self.t_title)
-        tbox.addWidget(self.tplot.toolbar)
+        tbox.addLayout(self.plot_header(self.t_title, self.tplot))
         tbox.addWidget(self.tplot.canvas, 1)
 
         # ================= painel do sinal =================
@@ -317,11 +531,10 @@ class Scope(QMainWindow):
         panel1 = self.panel(p1)
 
         # ================= gráfico do espectro =================
-        self.splot = LivePlot(self, theme.CYAN, "frequência (kHz)")
+        self.splot = LivePlot(self, theme.CYAN, "frequência (kHz)", snap_peak=True)
         self.s_title = label("Espectro", "title")
         sbox = QVBoxLayout()
-        sbox.addWidget(self.s_title)
-        sbox.addWidget(self.splot.toolbar)
+        sbox.addLayout(self.plot_header(self.s_title, self.splot))
         sbox.addWidget(self.splot.canvas, 1)
 
         # ================= painel do espectro =================
@@ -379,8 +592,8 @@ class Scope(QMainWindow):
         grid.addWidget(panel2, 1, 1)
         grid.setColumnStretch(0, 1)
         grid.setColumnMinimumWidth(1, 300)
-        grid.setRowStretch(0, 1)
-        grid.setRowStretch(1, 1)
+        grid.setRowStretch(0, 2)
+        grid.setRowStretch(1, 3)                     # espectro mais alto que o sinal
         root = QVBoxLayout()
         root.addLayout(row1)
         root.addLayout(row2)
@@ -408,10 +621,25 @@ class Scope(QMainWindow):
         self.refresh_ports()
         self.on_mode()
         self.update_buttons()
+        for pl in (self.tplot, self.splot):          # duplo clique / Início redesenham o quadro
+            pl.redraw_hook = self.redraw
         self.timer = QTimer(self, interval=40, timeout=self.tick)   # ~25 atualizações/s
         self.timer.start()
         self.slow = QTimer(self, interval=1000, timeout=self.tick_slow)
         self.slow.start()
+
+    @staticmethod
+    def plot_header(title, plot):
+        """Título à esquerda e barra do matplotlib à direita, na mesma linha."""
+        h = QHBoxLayout()
+        h.setContentsMargins(0, 0, 0, 0)
+        h.addWidget(title, 1)
+        hint = QLabel("roda: zoom (Shift: y · Ctrl: x e y) · arrastar: mover · duplo clique: voltar")
+        hint.setProperty("class", "sub")
+        h.addWidget(hint)
+        h.addWidget(plot.toolbar)
+        plot.toolbar.setMaximumHeight(26)
+        return h
 
     @staticmethod
     def block(layout):
@@ -721,8 +949,13 @@ class Scope(QMainWindow):
         self.tplot.ax.set_ylabel(["tensão no pino (V)", "tensão − média (V)", "corrente (A)"][m])
         db = self.s_scale.currentIndex() == 0
         self.splot.ax.set_ylabel(f"dB re 1 {u}" if db else f"amplitude de pico ({u})")
-        self.tplot.invalidate()
-        self.splot.invalidate()
+        self.tplot.fmt = lambda x, y, u=u: f"t = {x:.4f} ms\n{y:+.4f} {u}"
+        if db:
+            self.splot.fmt = lambda x, y, u=u: f"f = {fmt_f(x * 1000)}\n{y:.1f} dB re 1 {u}"
+        else:
+            self.splot.fmt = lambda x, y, u=u: f"f = {fmt_f(x * 1000)}\n{fmt_si(y, u)}"
+        for pl in (self.tplot, self.splot):          # unidade nova: volta à escala automática
+            pl.reset_view(redraw=False)
         self.y_span = 0.0
         self.s_top = None
         self.s_span = 0.0
