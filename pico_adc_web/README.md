@@ -338,6 +338,45 @@ vem do relógio do PC alinhado ao último quadro recebido do Pico: a precisão �
 de dezenas de ms (latência da USB e do Windows), boa para saber quando o
 eletrodo se moveu, não para medir atrasos finos.
 
+## Relatório de ruído (`tools/noise_report.py`)
+
+Mede o ruído de base do sistema a partir de uma captura feita **em repouso**
+(tudo ligado como na operação, sem corrente pelo sensor):
+
+```bash
+python tools/noise_report.py pc/captura_AAAAMMDD_HHMMSS.padc
+python tools/noise_report.py captura.padc --sens 0.183 --inicio 2 --fim 20
+python tools/noise_report.py captura.padc --png ruido.png   # ou --grafico
+python tools/noise_report.py captura.padc --espectro-csv espectro.csv
+```
+
+O relatório traz:
+
+- **Nível DC**: média do código e da tensão, que é o valor para o "Offset da
+  corrente", e quanto ela varia durante a captura.
+- **Ruído RMS AC por quadro**: geral, média, mediana, percentil 95, pior
+  quadro e dispersão, em LSB, mV e mA.
+- **Pico a pico, curtose e o núcleo do ruído** (σ robusto pela mediana dos
+  desvios, que os picos isolados não inflam), mais a contagem de amostras além
+  de 6σ do núcleo. Se o RMS for bem maior que o núcleo, o ruído é dominado por
+  picos isolados e não pelo ruído de fundo.
+- **Espectro médio** de todos os quadros (Hann, média de potência): piso de
+  ruído em µV/√Hz e µA/√Hz, ruído RMS por faixa (0–1, 1–10, 10–50, 50–100 e
+  100–250 kHz; a soma confere com o RMS geral) e os picos que se destacam do
+  piso local, com frequência e amplitude (interferências de fontes chaveadas,
+  60 Hz…).
+
+A conversão para corrente usa `--sens` ou, sem ele, a sensibilidade guardada
+pela interface (0,259 V/A se não houver). A figura tem a RMS de cada quadro ao
+longo do tempo, o histograma dos desvios em escala log com a gaussiana do
+núcleo, e o espectro médio com os picos marcados. Também lê um CSV exportado,
+desde que pequeno (até 300 MB); para capturas longas use o `.padc`.
+
+Para separar de onde vem o ruído, repita com: GP26 ligado a uma tensão fixa
+filtrada (só o ADC), entrada do condicionador numa tensão fixa (sem o
+sensor), sensor ligado sem corrente e, por fim, com a bancada energizada.
+Ruídos independentes somam em quadratura.
+
 ## Ajustes
 
 Em `src/acq.h`: `ACQ_N` (amostras por quadro), `ADC_GPIO`/`ADC_INPUT`.
