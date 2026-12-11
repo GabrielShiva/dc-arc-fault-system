@@ -9,7 +9,7 @@ import tempfile
 
 import matplotlib
 from PySide6.QtCore import QPointF
-from PySide6.QtGui import QColor, QFont, QFontDatabase, QPainter, QPalette, QPen
+from PySide6.QtGui import QColor, QFont, QFontDatabase, QIcon, QPainter, QPalette, QPen, QPixmap
 from PySide6.QtWidgets import QWidget
 
 # ---------------------------------------------------------------- cores
@@ -55,6 +55,20 @@ def arrow_dir() -> str:
             with open(os.path.join(d, f"{name}{suffix}.svg"), "w") as f:
                 f.write(svg)
     return d.replace("\\", "/")
+
+
+def media_icon(kind: str) -> QIcon:
+    """Ícone "play" ou "pause" desenhado em SVG (a fonte monoespaçada não tem ⏸)."""
+    shape = {"play": '<polygon points="3,1 13,7 3,13"/>',
+             "pause": '<rect x="3" y="1" width="3.5" height="12"/><rect x="9.5" y="1" width="3.5" height="12"/>'}[kind]
+    icon = QIcon()
+    for mode, color in ((QIcon.Normal, ACCENT), (QIcon.Disabled, FAINT)):
+        svg = (f'<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 16 14">'
+               f'<g fill="{color}">{shape}</g></svg>')
+        pm = QPixmap()
+        pm.loadFromData(svg.encode(), "SVG")
+        icon.addPixmap(pm, mode)
+    return icon
 
 
 def qss(mono: str, arrows: str) -> str:

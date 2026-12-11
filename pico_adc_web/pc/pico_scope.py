@@ -32,6 +32,7 @@ import time
 
 import numpy as np
 from PySide6.QtCore import QSettings, QSize, Qt, QTimer
+from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QComboBox, QDoubleSpinBox, QFileDialog,
                                QFormLayout, QFrame, QGridLayout, QHBoxLayout, QLabel, QMainWindow,
                                QMessageBox, QPushButton, QRadioButton, QScrollArea, QSlider, QSpinBox,
@@ -572,9 +573,27 @@ class Scope(QMainWindow):
         for b in (self.b_prev, self.b_next):
             b.setFixedWidth(36)
             b.setAutoRepeat(True)
+        # reprodução automática da captura aberta
+        self.b_play = QPushButton(" Reproduzir", clicked=self.toggle_play)
+        self.b_play.setIcon(theme.media_icon("play"))
+        self.b_play.setMinimumWidth(120)
+        self.b_play.setToolTip("Reproduz a captura do ponto atual até o fim (barra de espaço)")
+        self.speed = QComboBox()
+        for txt, v in (("0,1×", 0.1), ("0,25×", 0.25), ("0,5×", 0.5), ("1×", 1.0),
+                       ("2×", 2.0), ("5×", 5.0), ("10×", 10.0)):
+            self.speed.addItem(txt, v)
+        self.speed.setCurrentIndex(3)
+        self.speed.setToolTip("Velocidade da reprodução (1× = tempo real da captura)")
+        self.speed.currentIndexChanged.connect(self.rebase_play)
+        self.play_timer = QTimer(self, interval=40, timeout=self.play_step)
+        self.play_pos = 0.0              # índice (fracionário) do quadro na reprodução
+        self.play_clock = 0.0
+        self.play_setting = False        # True enquanto a reprodução move o controle
         self.pos_lbl = QLabel("")
         self.pos_lbl.setMinimumWidth(420)
         nav = QHBoxLayout()
+        nav.addWidget(self.b_play)
+        nav.addWidget(self.speed)
         nav.addWidget(self.b_prev)
         nav.addWidget(self.slider, 1)
         nav.addWidget(self.b_next)
@@ -601,6 +620,8 @@ class Scope(QMainWindow):
         root.addWidget(self.block(tl))
         w = QWidget()
         w.setLayout(root)
+        play_key = QShortcut(QKeySequence(Qt.Key_Space), w, self.toggle_play)
+        play_key.setContext(Qt.WidgetWithChildrenShortcut)   # só na aba de aquisição
         self.motor = MotorTab()
         self.motor.state_changed.connect(self.on_motor_state)
         self.motor.command_started.connect(self.on_motor_started)
@@ -680,8 +701,10 @@ class Scope(QMainWindow):
         self.b_refresh.setEnabled(not connected)
         self.b_conn.setText("Desconectar" if connected else "Conectar")
         review = self.view == "review" and self.ses is not None
-        for wdg in (self.slider, self.b_prev, self.b_next):
+        for wdg in (self.slider, self.b_prev, self.b_next, self.b_play, self.speed):
             wdg.setEnabled(review)
+        if not review:
+            self.stop_play()
         self.b_screen.setEnabled(self.view == "live")
 
     def set_cap_label(self, text, state=""):
@@ -828,6 +851,7 @@ class Scope(QMainWindow):
             self.load_session(path)
 
     def close_session(self):
+        self.stop_play()
         if self.ses is not None:
             self.ses.close()
             self.ses = None
@@ -880,6 +904,9 @@ class Scope(QMainWindow):
             return
         s = self.ses
         i = max(0, min(i, len(s) - 1))
+        if self.play_timer.isActive() and not self.play_setting:
+            self.play_pos = float(i)             # usuário mexeu: continua daqui
+            self.play_clock = time.perf_counter()
         self.show_frame(s.frame(i), t_cap=float(s.t[i]))
         self.timeline.set_cursor(float(s.t[i]))
         txt = f"t = {s.t[i]:.4f} s de {s.duration:.2f} s · quadro {i + 1} de {len(s)}"
@@ -892,6 +919,49 @@ class Scope(QMainWindow):
             elif pos is not None:
                 txt += f" → {pos:.3f} mm" + ("" if res == "ok" else f" ({res})")
         self.pos_lbl.setText(txt)
+
+    # ------------------------------------------------------------------ reprodução
+    def toggle_play(self):
+        if self.play_timer.isActive():
+            self.stop_play()
+            return
+        if self.view != "review" or self.ses is None:
+            return
+        if self.slider.value() >= len(self.ses) - 1:
+            self.slider.setValue(0)              # no fim: recomeça do início
+        self.play_pos = float(self.slider.value())
+        self.play_clock = time.perf_counter()
+        self.play_timer.start()
+        self.b_play.setText(" Pausar")
+        self.b_play.setIcon(theme.media_icon("pause"))
+
+    def stop_play(self):
+        self.play_timer.stop()
+        self.b_play.setText(" Reproduzir")
+        self.b_play.setIcon(theme.media_icon("play"))
+
+    def rebase_play(self, *_):
+        self.play_clock = time.perf_counter()
+
+    def play_step(self):
+        s = self.ses
+        if s is None or self.view != "review":
+            self.stop_play()
+            return
+        now = time.perf_counter()
+        # avança por índice: pausas da captura são puladas, não esperadas
+        self.play_pos += (now - self.play_clock) * self.speed.currentData() / s.frame_s
+        self.play_clock = now
+        last = len(s) - 1
+        i = min(int(self.play_pos), last)
+        if i != self.slider.value():
+            self.play_setting = True
+            try:
+                self.slider.setValue(i)
+            finally:
+                self.play_setting = False
+        if i >= last:
+            self.stop_play()
 
     def last_event_before(self, t):
         best = None
