@@ -578,13 +578,6 @@ class Scope(QMainWindow):
         self.b_play.setIcon(theme.media_icon("play"))
         self.b_play.setMinimumWidth(120)
         self.b_play.setToolTip("Reproduz a captura do ponto atual até o fim (barra de espaço)")
-        self.speed = QComboBox()
-        for txt, v in (("0,1×", 0.1), ("0,25×", 0.25), ("0,5×", 0.5), ("1×", 1.0),
-                       ("2×", 2.0), ("5×", 5.0), ("10×", 10.0)):
-            self.speed.addItem(txt, v)
-        self.speed.setCurrentIndex(3)
-        self.speed.setToolTip("Velocidade da reprodução (1× = tempo real da captura)")
-        self.speed.currentIndexChanged.connect(self.rebase_play)
         self.play_timer = QTimer(self, interval=40, timeout=self.play_step)
         self.play_pos = 0.0              # índice (fracionário) do quadro na reprodução
         self.play_clock = 0.0
@@ -593,7 +586,6 @@ class Scope(QMainWindow):
         self.pos_lbl.setMinimumWidth(420)
         nav = QHBoxLayout()
         nav.addWidget(self.b_play)
-        nav.addWidget(self.speed)
         nav.addWidget(self.b_prev)
         nav.addWidget(self.slider, 1)
         nav.addWidget(self.b_next)
@@ -701,7 +693,7 @@ class Scope(QMainWindow):
         self.b_refresh.setEnabled(not connected)
         self.b_conn.setText("Desconectar" if connected else "Conectar")
         review = self.view == "review" and self.ses is not None
-        for wdg in (self.slider, self.b_prev, self.b_next, self.b_play, self.speed):
+        for wdg in (self.slider, self.b_prev, self.b_next, self.b_play):
             wdg.setEnabled(review)
         if not review:
             self.stop_play()
@@ -940,17 +932,14 @@ class Scope(QMainWindow):
         self.b_play.setText(" Reproduzir")
         self.b_play.setIcon(theme.media_icon("play"))
 
-    def rebase_play(self, *_):
-        self.play_clock = time.perf_counter()
-
     def play_step(self):
         s = self.ses
         if s is None or self.view != "review":
             self.stop_play()
             return
         now = time.perf_counter()
-        # avança por índice: pausas da captura são puladas, não esperadas
-        self.play_pos += (now - self.play_clock) * self.speed.currentData() / s.frame_s
+        # tempo real da captura, por índice: pausas da captura são puladas, não esperadas
+        self.play_pos += (now - self.play_clock) / s.frame_s
         self.play_clock = now
         last = len(s) - 1
         i = min(int(self.play_pos), last)

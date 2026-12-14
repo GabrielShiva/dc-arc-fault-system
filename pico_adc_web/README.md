@@ -137,12 +137,12 @@ desloca o trecho e duplo clique volta à captura inteira.
 
 **Reproduzir a captura:** o botão *Reproduzir* (ou a barra de espaço, na aba
 de aquisição) faz o cursor andar sozinho do ponto atual até o fim, mostrando
-sinal e espectro de cada trecho; *Pausar* para onde está. A lista ao lado
-escolhe a velocidade (0,1× a 10×; 1× é o tempo real da captura). As pausas da
-captura são puladas, sem espera. Durante a reprodução dá para arrastar o
+sinal e espectro de cada trecho, no tempo real da captura; *Pausar* para onde
+está. As pausas da captura são puladas, sem espera. Durante a reprodução dá para arrastar o
 controle, clicar na curva ou usar ◀ ▶: ela continua a partir do novo ponto.
 Apertar *Reproduzir* no fim recomeça do início. A tela atualiza ~25 vezes por
-segundo, então em 1× cada atualização pula uns 5 quadros (8,2 ms cada).
+segundo, então cada atualização pula uns 5 quadros (8,2 ms cada); para ver
+quadro a quadro, pause e use ◀ ▶.
 
 **Navegar nos gráficos de sinal e espectro:**
 
