@@ -1,8 +1,9 @@
-"""Tema escuro da interface: fundo preto com grade, blocos com borda âmbar,
-fonte monoespaçada e gráficos do matplotlib nas mesmas cores.
+"""Temas da interface (claro, o padrão, e escuro): fundo com grade, blocos com
+borda âmbar, fonte monoespaçada e gráficos do matplotlib nas mesmas cores.
 
 Uso: theme.apply(app) logo depois de criar a QApplication (antes das janelas
-e dos gráficos)."""
+e dos gráficos). O tema escolhido fica guardado no QSettings ("tema") e vale
+a partir da próxima abertura do programa."""
 
 import os
 import tempfile
@@ -13,23 +14,105 @@ from PySide6.QtGui import QColor, QFont, QFontDatabase, QIcon, QPainter, QPalett
 from PySide6.QtWidgets import QWidget
 
 # ---------------------------------------------------------------- cores
-BG = "#08080a"           # fundo da janela
-GRID = "#16161a"         # linhas da grade do fundo
-GRID_MAJOR = "#1d1d22"
-PANEL = "#0f0f12"        # interior dos blocos
-FIELD = "#18181c"        # campos e botões
-FIELD_HOVER = "#222228"
-LINE = "#2c2c33"         # bordas discretas
-ACCENT = "#e3a238"       # âmbar das bordas dos blocos
-ACCENT_DIM = "#8a6524"
-TEXT = "#e6e6e6"
-MUTED = "#8b8b94"
-FAINT = "#55555d"
-GREEN = "#3ddc84"
-RED = "#ff5a52"
-YELLOW = "#ffc44d"
-CYAN = "#4fd2e6"
-BLUE = "#5aa9ff"
+# Dois temas com as mesmas chaves. use() copia um deles para as variáveis do
+# módulo (theme.BG, theme.ACCENT, ...), que o resto da interface lê.
+THEMES = {
+    "escuro": dict(
+        BG="#08080a",            # fundo da janela
+        GRID="#16161a",          # linhas da grade do fundo
+        GRID_MAJOR="#1d1d22",
+        PANEL="#0f0f12",         # interior dos blocos
+        FIELD="#18181c",         # campos e botões
+        FIELD_HOVER="#222228",
+        LINE="#2c2c33",          # bordas discretas
+        ACCENT="#e3a238",        # âmbar das bordas dos blocos
+        ACCENT_DIM="#8a6524",
+        TEXT="#e6e6e6",
+        MUTED="#8b8b94",
+        FAINT="#55555d",
+        GREEN="#3ddc84",
+        RED="#ff5a52",
+        YELLOW="#ffc44d",
+        CYAN="#4fd2e6",
+        BLUE="#5aa9ff",
+        OFF_BG="#111114",        # botão desativado
+        OFF_LINE="#1f1f24",
+        CONSOLE="#0b0b0e",       # console do motor
+        PLOT_BG="#0b0b0e",       # área dos gráficos
+        PLOT_GRID="#2a2a31",
+        PAUSE_SPAN="#3a3a42",    # pausas na linha do tempo
+        SWITCH_OFF="#2a2a30",
+        SCROLL="#33333b",
+        SHADOW="#050506",
+        STOP_BG="#8f1f1a",       # botão PARAR do motor
+        STOP_HOVER="#b3261f",
+        STOP_OFF_BG="#2a1513",
+        STOP_OFF_TEXT="#a06a66",
+        STOP_OFF_LINE="#6a2a26",
+        WARN_BG="#241a08",       # faixa amarela de posição não confirmada
+    ),
+    "claro": dict(
+        BG="#f1f0ec",
+        GRID="#e5e3dd",
+        GRID_MAJOR="#dad7cf",
+        PANEL="#ffffff",
+        FIELD="#f7f6f3",
+        FIELD_HOVER="#eceae4",
+        LINE="#cdcac2",
+        ACCENT="#c47d0e",
+        ACCENT_DIM="#f2d6a2",
+        TEXT="#1c1c1f",
+        MUTED="#62626a",
+        FAINT="#a9a9af",
+        GREEN="#178a4a",
+        RED="#d1342b",
+        YELLOW="#9a6a00",
+        CYAN="#0b84a0",
+        BLUE="#2a66c9",
+        OFF_BG="#efeeea",
+        OFF_LINE="#dddad3",
+        CONSOLE="#fbfbf9",
+        PLOT_BG="#ffffff",
+        PLOT_GRID="#e3e1db",
+        PAUSE_SPAN="#dcd9d1",
+        SWITCH_OFF="#d4d1c9",
+        SCROLL="#c6c3bb",
+        SHADOW="#b8b5ad",
+        STOP_BG="#c62d25",
+        STOP_HOVER="#e03b32",
+        STOP_OFF_BG="#f4dedc",
+        STOP_OFF_TEXT="#b8817d",
+        STOP_OFF_LINE="#e2b3af",
+        WARN_BG="#fff3d4",
+    ),
+}
+DEFAULT = "claro"
+NAMES = {"claro": "Claro", "escuro": "Escuro"}
+SETTINGS = ("pico_adc", "pico_scope")      # mesmo QSettings da interface
+current = None
+
+
+def use(name: str):
+    """Escolhe o tema (só as cores; apply() aplica na aplicação)."""
+    global current
+    if name not in THEMES:
+        name = DEFAULT
+    globals().update(THEMES[name])
+    current = name
+
+
+def saved() -> str:
+    from PySide6.QtCore import QSettings
+    name = QSettings(*SETTINGS).value("tema", DEFAULT, type=str)
+    return name if name in THEMES else DEFAULT
+
+
+def save(name: str):
+    from PySide6.QtCore import QSettings
+    QSettings(*SETTINGS).setValue("tema", name)
+
+
+use(DEFAULT)
 
 MONO_CANDIDATES = ["JetBrains Mono", "Cascadia Mono", "Cascadia Code", "Fira Code",
                    "Source Code Pro", "Consolas", "DejaVu Sans Mono", "Courier New"]
@@ -95,7 +178,7 @@ QPushButton {{ background: {FIELD}; color: {TEXT}; border: 1px solid {LINE}; bor
 QPushButton:hover {{ border-color: {ACCENT}; background: {FIELD_HOVER}; }}
 QPushButton:pressed {{ background: {ACCENT_DIM}; }}
 QPushButton:checked {{ border-color: {ACCENT}; color: {ACCENT}; }}
-QPushButton:disabled {{ color: {FAINT}; border-color: #1f1f24; background: #111114; }}
+QPushButton:disabled {{ color: {FAINT}; border-color: {OFF_LINE}; background: {OFF_BG}; }}
 
 /* campos */
 QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox, QPlainTextEdit, QTextEdit {{
@@ -103,7 +186,7 @@ QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox, QPlainTextEdit, QTextEdit {{
     padding: 3px 6px; selection-background-color: {ACCENT_DIM}; }}
 QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus {{ border-color: {ACCENT}; }}
 QLineEdit:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled, QComboBox:disabled {{ color: {FAINT}; }}
-QPlainTextEdit {{ background: #0b0b0e; }}
+QPlainTextEdit {{ background: {CONSOLE}; }}
 QSpinBox::up-button, QDoubleSpinBox::up-button, QSpinBox::down-button, QDoubleSpinBox::down-button {{
     background: transparent; border: none; width: 16px; }}
 QSpinBox::up-button:hover, QDoubleSpinBox::up-button:hover,
@@ -124,7 +207,7 @@ QRadioButton::indicator {{ width: 11px; height: 11px; border-radius: 6px; border
     background: {FIELD}; }}
 QRadioButton::indicator:checked {{ background: {ACCENT}; border-color: {ACCENT}; }}
 QCheckBox::indicator {{ width: 24px; height: 12px; border-radius: 6px; border: 1px solid {LINE};
-    background: #2a2a30; }}
+    background: {SWITCH_OFF}; }}
 QCheckBox::indicator:checked {{ background: {GREEN}; border-color: {GREEN}; }}
 
 /* abas */
@@ -142,7 +225,7 @@ QSlider::handle:horizontal {{ background: {ACCENT}; width: 12px; height: 12px; m
     border-radius: 6px; }}
 QScrollBar:vertical {{ background: transparent; width: 9px; margin: 0; }}
 QScrollBar:horizontal {{ background: transparent; height: 9px; margin: 0; }}
-QScrollBar::handle {{ background: #33333b; border-radius: 4px; min-height: 24px; min-width: 24px; }}
+QScrollBar::handle {{ background: {SCROLL}; border-radius: 4px; min-height: 24px; min-width: 24px; }}
 QScrollBar::handle:hover {{ background: {ACCENT_DIM}; }}
 QScrollBar::add-line, QScrollBar::sub-line {{ width: 0; height: 0; }}
 QScrollBar::add-page, QScrollBar::sub-page {{ background: transparent; }}
@@ -165,7 +248,7 @@ def palette() -> QPalette:
                     (QPalette.AlternateBase, PANEL), (QPalette.Text, TEXT), (QPalette.Button, FIELD),
                     (QPalette.ButtonText, TEXT), (QPalette.ToolTipBase, PANEL),
                     (QPalette.ToolTipText, TEXT), (QPalette.Highlight, ACCENT_DIM),
-                    (QPalette.HighlightedText, TEXT), (QPalette.Mid, FAINT), (QPalette.Dark, "#050506"),
+                    (QPalette.HighlightedText, TEXT), (QPalette.Mid, FAINT), (QPalette.Dark, SHADOW),
                     (QPalette.Light, LINE), (QPalette.PlaceholderText, FAINT), (QPalette.Link, ACCENT)]:
         p.setColor(role, QColor(c))
     for role in (QPalette.WindowText, QPalette.Text, QPalette.ButtonText):
@@ -175,17 +258,19 @@ def palette() -> QPalette:
 
 def apply_mpl(mono: str):
     matplotlib.rcParams.update({
-        "figure.facecolor": PANEL, "axes.facecolor": "#0b0b0e", "savefig.facecolor": PANEL,
+        "figure.facecolor": PANEL, "axes.facecolor": PLOT_BG, "savefig.facecolor": PANEL,
         "axes.edgecolor": LINE, "axes.labelcolor": MUTED, "axes.titlecolor": TEXT,
         "xtick.color": MUTED, "ytick.color": MUTED, "text.color": TEXT,
-        "grid.color": "#2a2a31", "grid.alpha": 1.0, "grid.linewidth": 0.6,
+        "grid.color": PLOT_GRID, "grid.alpha": 1.0, "grid.linewidth": 0.6,
         "font.family": "monospace", "font.monospace": [mono] + MONO_CANDIDATES,
         "font.size": 8.5, "axes.labelsize": 8.5, "legend.facecolor": PANEL,
         "legend.edgecolor": LINE,
     })
 
 
-def apply(app):
+def apply(app, name=None):
+    """Aplica o tema guardado (ou 'name')."""
+    use(name or saved())
     app.setStyle("Fusion")
     app.setPalette(palette())
     mono = mono_family()

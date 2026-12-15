@@ -17,21 +17,26 @@ import theme
 JOG_STEPS = (-5.0, -1.0, -0.1, 0.1, 1.0, 5.0)     # mm
 HELLO_TIMEOUT_S = 2.5                            # espera pelo primeiro prompt
 
-CSS = """
+CSS_TEMPLATE = """
 QLabel#pos { font-size: 30px; font-weight: 700; color: ACCENT; }
 QLabel#mstate[state="ready"] { color: GREEN; font-weight: 700; }
 QLabel#mstate[state="busy"] { color: YELLOW; font-weight: 700; }
 QLabel#mstate[state="bad"] { color: RED; font-weight: 700; }
-QPushButton#stop { background: #8f1f1a; color: white; font-weight: 700; padding: 8px 18px;
+QPushButton#stop { background: STOP_BG; color: white; font-weight: 700; padding: 8px 18px;
                    border: 1px solid RED; }
-QPushButton#stop:hover { background: #b3261f; }
-QPushButton#stop:disabled { background: #2a1513; color: #a06a66; border-color: #6a2a26; }
-QFrame#pconf { background: #241a08; border: 1px solid YELLOW; border-radius: 8px; }
+QPushButton#stop:hover { background: STOP_HOVER; }
+QPushButton#stop:disabled { background: STOP_OFF_BG; color: STOP_OFF_TEXT; border-color: STOP_OFF_LINE; }
+QFrame#pconf { background: WARN_BG; border: 1px solid YELLOW; border-radius: 8px; }
 QFrame#pconf QLabel { color: YELLOW; background: transparent; }
 QLabel#pnote[warn="true"] { color: RED; font-weight: 700; }
 """
-for _k in ("ACCENT", "GREEN", "YELLOW", "RED"):
-    CSS = CSS.replace(_k, getattr(theme, _k))
+def css() -> str:
+    """Folha de estilo da aba com as cores do tema atual."""
+    s = CSS_TEMPLATE
+    for k in ("STOP_OFF_TEXT", "STOP_OFF_LINE", "STOP_OFF_BG", "STOP_HOVER", "STOP_BG", "WARN_BG",
+              "ACCENT", "GREEN", "YELLOW", "RED"):
+        s = s.replace(k, getattr(theme, k))
+    return s
 
 
 def num(v: float) -> str:
@@ -113,7 +118,7 @@ class MotorTab(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setStyleSheet(CSS)
+        self.setStyleSheet(css())
         self.link = None
         self.st = em.MotorState()
         self.conn = "off"            # off | hello | ready | busy | repl | mute

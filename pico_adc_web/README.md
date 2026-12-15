@@ -161,11 +161,18 @@ exibição volta à escala automática.
 
 ### Exibição
 
-A interface usa um tema escuro próprio (`pc/theme.py`): fundo quadriculado,
-blocos com borda âmbar, fonte monoespaçada (a primeira instalada entre
-JetBrains Mono, Cascadia Mono, Fira Code, Consolas…) e gráficos nas mesmas
-cores. Sinal em âmbar, espectro e linha do tempo em ciano; comandos do motor
-em verde (ou vermelho, se deram erro).
+A interface tem dois temas (`pc/theme.py`), **claro** (o padrão) e
+**escuro**, com o mesmo desenho: fundo quadriculado, blocos com borda âmbar,
+fonte monoespaçada (a primeira instalada entre JetBrains Mono, Cascadia Mono,
+Fira Code, Consolas…) e gráficos nas mesmas cores. Sinal em âmbar, espectro e
+linha do tempo em ciano; comandos do motor em verde (ou vermelho, se deram
+erro).
+
+O tema é escolhido na lista *Tema* (canto superior direito da aba de
+aquisição) e fica guardado entre execuções. Ele só vale com o programa
+reaberto: ao trocar, a interface pergunta se pode reabrir agora (isso fecha
+as conexões com o Pico e o ESP32). Com captura ou exportação em andamento,
+não pergunta: o tema novo vale na próxima abertura.
 
 
 - *Tensão (com DC)*: `v = código × 3,3 / 4096`, escala fixa de 0 a 3,3 V

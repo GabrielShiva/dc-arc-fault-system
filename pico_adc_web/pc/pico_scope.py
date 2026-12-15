@@ -31,7 +31,7 @@ import sys
 import time
 
 import numpy as np
-from PySide6.QtCore import QSettings, QSize, Qt, QTimer
+from PySide6.QtCore import QProcess, QSettings, QSize, Qt, QTimer
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QComboBox, QDoubleSpinBox, QFileDialog,
                                QFormLayout, QFrame, QGridLayout, QHBoxLayout, QLabel, QMainWindow,
@@ -52,10 +52,9 @@ F_MAX_DEFAULT = 90_000          # Hz
 PEAK_MIN_HZ = 500               # o maior pico é procurado acima disto (fora do lóbulo do DC/60 Hz)
 TIMELINE_POINTS = 3000          # pontos desenhados na linha do tempo (envoltória)
 
-CSS = """
-QLabel#capstate[state="rec"] { color: {red}; font-weight: 700; }
-QLabel#capstate[state="pause"] { color: {yellow}; font-weight: 700; }
-""".replace("{red}", theme.RED).replace("{yellow}", theme.YELLOW)
+def css() -> str:
+    return ('QLabel#capstate[state="rec"] { color: %s; font-weight: 700; }\n'
+            'QLabel#capstate[state="pause"] { color: %s; font-weight: 700; }\n' % (theme.RED, theme.YELLOW))
 
 
 def fmt_si(x, unit):
@@ -380,7 +379,7 @@ class Timeline:
             y = np.insert(np.asarray(y, dtype=float), gaps, np.nan)
         ax.plot(t, y, lw=0.8, color=theme.CYAN)
         for a, b in pauses:
-            ax.axvspan(a, b, color="#3a3a42", alpha=0.6, lw=0)
+            ax.axvspan(a, b, color=theme.PAUSE_SPAN, alpha=0.6, lw=0)
         self.draw_events(events)
         self.duration = duration
         if self.xview is not None and self.xview[1] <= duration:
@@ -420,7 +419,7 @@ class Scope(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Bancada de arco — aquisição (Pico) e motor do eletrodo (ESP32)")
-        self.setStyleSheet(CSS)
+        self.setStyleSheet(css())
         self.settings = QSettings("pico_adc", "pico_scope")
         self.folder = self.settings.value("pasta", "", type=str)
 
@@ -452,6 +451,12 @@ class Scope(QMainWindow):
         self.folder_lbl.setMinimumWidth(200)
         b_folder = QPushButton("Escolher pasta…", clicked=self.choose_folder)
         self.b_screen = QPushButton("Pausar tela", checkable=True, toggled=self.set_screen_paused)
+        self.theme_box = QComboBox()
+        for key, txt in theme.NAMES.items():
+            self.theme_box.addItem(txt, key)
+        self.theme_box.setCurrentIndex(self.theme_box.findData(theme.current))
+        self.theme_box.setToolTip("Tema da interface (vale ao reabrir o programa)")
+        self.theme_box.currentIndexChanged.connect(self.change_theme)
         row1 = QHBoxLayout()
         row1.addWidget(QLabel("Porta:"))
         for w in (self.port, self.b_refresh, self.b_conn):
@@ -461,6 +466,9 @@ class Scope(QMainWindow):
         row1.addWidget(self.folder_lbl, 1)
         row1.addWidget(b_folder)
         row1.addWidget(self.b_screen)
+        row1.addSpacing(12)
+        row1.addWidget(QLabel("Tema:"))
+        row1.addWidget(self.theme_box)
 
         # ================= linha 2: captura =================
         self.b_start = QPushButton("Iniciar nova captura", clicked=self.start_capture)
@@ -1193,6 +1201,22 @@ class Scope(QMainWindow):
     def on_motor_state(self):
         m = self.motor
         self.motor_lbl.setText(f"Motor: {m.position_text()}" if m.link else "Motor: desconectado")
+
+    def change_theme(self, _i):
+        name = self.theme_box.currentData()
+        theme.save(name)                         # guarda sempre (inclusive ao desistir da troca)
+        if name == theme.current:
+            return
+        busy = self.cap_state != "idle" or self.exporter is not None
+        if busy:
+            QMessageBox.information(self, "Tema", "O novo tema vale a partir da próxima vez que o "
+                                    "programa for aberto (há uma captura ou exportação em andamento).")
+            return
+        r = QMessageBox.question(self, "Tema", "Reabrir o programa agora para aplicar o tema?\n"
+                                 "As conexões com o Pico e o ESP32 serão fechadas.")
+        if r == QMessageBox.Yes:
+            QProcess.startDetached(sys.executable, [os.path.abspath(sys.argv[0])] + sys.argv[1:])
+            self.close()
 
     def closeEvent(self, ev):
         self.disconnect()
